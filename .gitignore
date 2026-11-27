@@ -1,0 +1,8 @@
+/target/
+/.glacierpack/
+*.db
+*.db-shm
+*.db-wal
+*.gpk
+*.recovery
+.env

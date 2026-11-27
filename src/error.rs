@@ -1,0 +1,53 @@
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid pack: {0}")]
+    InvalidPack(String),
+    #[error("integrity verification failed: {0}")]
+    Integrity(String),
+    #[error("authentication failed: wrong key or damaged encrypted data")]
+    Authentication,
+    #[error("unsupported format: {0}")]
+    Unsupported(String),
+    #[error("content is not archived: {0}")]
+    NotArchived(String),
+    #[error("Glacier restore is pending for pack {0}")]
+    RestorePending(uuid::Uuid),
+    #[error("refusing unsafe operation: {0}")]
+    UnsafeOperation(String),
+    #[error("configuration error: {0}")]
+    Configuration(String),
+    #[error("path is outside the logical namespace: {0}")]
+    InvalidPath(PathBuf),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("price unavailable: {0}")]
+    PriceUnknown(String),
+    #[error("I/O error for {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    IoDirect(#[from] std::io::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+impl Error {
+    #[must_use]
+    pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;

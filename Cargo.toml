@@ -1,0 +1,71 @@
+[package]
+name = "glacierpack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Encrypted, file-atomic backup filesystem for Amazon S3 Glacier"
+license = "MPL-2.0"
+
+[features]
+default = ["aws"]
+aws = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-sdk-pricing"]
+fuse = ["dep:fuser", "dep:libc"]
+
+[dependencies]
+anyhow = "1.0"
+argon2 = "0.5"
+async-trait = "0.1"
+aws-config = { version = "1.8", optional = true }
+aws-sdk-s3 = { version = "1.106", optional = true }
+aws-sdk-pricing = { version = "1.92", optional = true }
+base64 = "0.22"
+bincode = { version = "2.0", features = ["serde"] }
+bytes = "1.10"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+crc32fast = "1.5"
+filetime = "0.2"
+fs2 = "0.4"
+fuser = { version = "0.16", optional = true }
+futures = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+libc = { version = "0.2", optional = true }
+rand = "0.8"
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl", "modern_sqlite"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3.23"
+thiserror = "2.0"
+tokio = { version = "1.48", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
+walkdir = "2.5"
+zeroize = { version = "1.8", features = ["zeroize_derive"] }
+zstd = "0.13"
+
+[dev-dependencies]
+assert_matches = "1.5"
+filetime = "0.2"
+proptest = "1.9"
+tokio = { version = "1.48", features = ["test-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"

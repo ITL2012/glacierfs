@@ -1,0 +1,14 @@
+target
+.git
+.gitignore
+.claude
+.glacierpack
+*.db
+*.db-shm
+*.db-wal
+*.gpk
+*.recovery
+.env
+.env.*
+**/__pycache__
+decider-reports
