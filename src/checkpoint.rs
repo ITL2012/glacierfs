@@ -409,4 +409,37 @@ mod tests {
         assert_ne!(first_fingerprint, second_fingerprint);
         assert_eq!(path_bytes(&first), b"/source-\xff");
     }
+
+    #[test]
+    fn non_utf8_config_paths_support_fingerprinting_and_serialization() {
+        let home = PathBuf::from(OsString::from_vec(b"/vault-\xff".to_vec()));
+        let vault = Uuid::new_v4();
+        let dataset = Uuid::new_v4();
+        let config = Config::new(&home, vault);
+        fingerprint(Path::new("/source"), dataset, &config, None, None).unwrap();
+
+        let json = serde_json::to_vec(&config).unwrap();
+        let decoded: Config = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            decoded.encryption.recovery_bundle,
+            config.encryption.recovery_bundle
+        );
+        assert_eq!(
+            decoded.encryption.local_catalog,
+            config.encryption.local_catalog
+        );
+        assert_eq!(
+            decoded.encryption.scratch_directory,
+            config.encryption.scratch_directory
+        );
+        assert_eq!(decoded.cache.local_directory, config.cache.local_directory);
+
+        let text = toml::to_string(&config).unwrap();
+        let decoded: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            decoded.encryption.recovery_bundle,
+            config.encryption.recovery_bundle
+        );
+        assert_eq!(decoded.cache.local_directory, config.cache.local_directory);
+    }
 }

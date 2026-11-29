@@ -111,8 +111,8 @@ This report tracks verified implementation status. Unchecked items are not claim
 
 ## Stage 8 — Final validation
 
-- [x] Full debug suite passes: 141 tests, 0 failures on 2026-11-29, including the checkpoint and restricted-directory regression tests.
-- [x] Optimized release suite passes: 141 tests, 0 failures on 2026-11-29. The optional `telemetry` feature also compiles.
+- [x] Full debug suite passes: 143 tests, 0 failures on 2026-11-29, including the checkpoint and restricted-directory regression tests.
+- [x] Optimized release suite passes: 143 tests, 0 failures on 2026-11-29. The optional `telemetry` feature also compiles.
 - [x] The documented lint gate `cargo clippy --all-targets -- -D warnings -A clippy::pedantic` and `cargo fmt --check` pass on 2026-11-29. Additionally denying the pedantic group reports style/cast diagnostics and is not claimed clean.
 - [ ] Large-data, millions-of-files, crash/concurrency, real Linux FUSE, security review, and live AWS cost/disaster-recovery validation completed.
 

@@ -66,13 +66,17 @@ pub struct PackingConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptionConfig {
     pub algorithm: String,
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub recovery_bundle: PathBuf,
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub local_catalog: PathBuf,
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub scratch_directory: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheConfig {
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub local_directory: PathBuf,
     pub maximum_bytes: u64,
     pub maximum_age_days: u32,

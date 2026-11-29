@@ -6,7 +6,7 @@ This supersedes the earlier 24-item implemented backlog. It reviews the original
 
 Items 1–6 are implemented on this branch. Checkpoint jobs are bound to dataset and resolved policy identity, resume compares a fresh complete source scan before reusing pack artifacts, checkpoint paths use byte storage, directory metadata is finalized after descendants, completed snapshot timestamps are preserved, repair scratch uses a cleanup guard, and non-forced repair requires a confirmed missing primary.
 
-Validation after the changes: 141 tests passed in both debug and release modes on macOS; formatting, the documented Clippy gate, `git diff --check`, and the telemetry build passed. The no-default-features build passed with the pre-existing `unused_mut` warning at `src/cli.rs:415`. A Linux-only non-UTF-8 checkpoint integration test was added but could not be run on this host; the platform-independent Unix fingerprint test passed. No live AWS, Linux FUSE, or Docker validation was added.
+Validation after the changes: 143 tests passed in both debug and release modes on macOS; formatting, the documented Clippy gate, `git diff --check`, and the telemetry build passed. The no-default-features build passed with the pre-existing `unused_mut` warning at `src/cli.rs:415`. A Linux-only non-UTF-8 checkpoint integration test was added but could not be run on this host; the platform-independent Unix fingerprint test passed. No live AWS, Linux FUSE, or Docker validation was added.
 
 The cost, scaling, and deployment-validation items remain open.
 
@@ -224,7 +224,7 @@ Decide and document whether xattrs, ACLs, sparse files, hard links, ownership re
 
 | Phase | Deliverables | Exit gate |
 |---|---|---|
-| **0: correctness — implemented locally** | Items 1–6 | Reproduced cases are regression tests; 141 debug and 141 release tests pass on macOS; checkpoint dataset/policy identity is enforced |
+| **0: correctness — implemented locally** | Items 1–6 | Reproduced cases are regression tests; 143 debug and 143 release tests pass on macOS; checkpoint dataset/policy identity is enforced |
 | **1: trustworthy economics** | Items 7–13 | Golden storage-class/retention/cache/mirror cases; all applicable charges are priced, explicitly unknown, or zero-by-rule |
 | **2: scale and operability** | Items 14–18 | Near-linear cache behavior, bounded measured recovery memory, CI feature matrix, clean upgrade fixtures |
 | **3: production evidence** | Items 19–20 | Authorized AWS and Linux results with budgets and acceptance reports; supported metadata scope documented |

@@ -141,3 +141,42 @@ async fn corrupt_replica_is_never_used_for_repair() {
     );
     assert!(catalog.get_capsule(pack_id).unwrap().is_some());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_primary_does_not_trigger_replica_repair() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new().unwrap();
+    let (config, keys, catalog, storage, _, pack_id, _) = mirrored_backup(&root).await;
+    let pack = catalog.get_pack(pack_id).unwrap();
+    let primary = ObjectRef::new(&pack.bucket, &pack.object_key);
+    let current = root
+        .path()
+        .join("objects")
+        .join(&primary.bucket)
+        .join("objects")
+        .join(hex::encode(primary.key.as_bytes()))
+        .join("current.json");
+    fs::set_permissions(&current, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let result = glacierfs::repair::repair_pack(&catalog, &keys, &storage, &config, pack_id).await;
+    fs::set_permissions(&current, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(
+        result.is_err(),
+        "an ambiguous primary error must stop repair"
+    );
+    assert_eq!(
+        catalog.get_pack(pack_id).unwrap().object_key,
+        pack.object_key
+    );
+    let repairs: i64 = catalog
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM pack_repairs WHERE pack_id = ?1",
+            [pack_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(repairs, 0);
+}
