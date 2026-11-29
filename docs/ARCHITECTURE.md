@@ -1,4 +1,4 @@
-# GlacierPack architecture
+# GlacierFS architecture
 
 ## Recovery invariants
 
@@ -36,13 +36,13 @@ A random 256-bit vault master key is wrapped with XChaCha20-Poly1305 using an Ar
 
 ## Catalog and snapshots
 
-SQLCipher protects the local catalog. Content-addressed immutable directory nodes provide persistent copy-on-write snapshots: unchanged directory IDs are reused, while changed ancestors receive new nodes. Snapshot manifests reference a root directory, parent, dataset, required packs, format version, and checksum. Remote catalog generations and root pointers are versioned; conditional writes prevent lost concurrent commits.
+SQLCipher protects the local catalog. Content-addressed immutable directory nodes provide persistent copy-on-write snapshots: unchanged directory IDs are reused, while changed ancestors receive new nodes. Snapshot manifests reference a root directory, parent, dataset, required packs, format version, and checksum. Remote catalog generations and root pointers are versioned; conditional writes prevent lost concurrent commits. New generations embed the target manifest and reference older immutable manifests by UUID, with current retention state carried separately in each reference. Envelopes use compact bincode plus optional Zstandard compression, while JSON decoding remains supported for older generations.
 
 Content rows identify physical record locations. Snapshot reachability, reconstructed from directory trees,—not a mutable reference counter—is the garbage-collection authority. A pack is collectable only when unreachable, outside grace/retention and minimum-storage periods, all noncurrent object versions are accounted for, and an operator explicitly approves execution.
 
 ## Storage and commit
 
-S3 keys are opaque UUIDs under logical prefixes. Archive, cache, and catalog buckets can differ. Small opaque user metadata is limited to format/version/UUID/checksum references. Multipart state and restore jobs are persisted locally. ETags are never used as content hashes. S3 checksums supplement, not replace, GlacierPack hashes.
+S3 keys are opaque UUIDs under logical prefixes. Archive, cache, and catalog buckets can differ. Small opaque user metadata is limited to format/version/UUID/checksum references. Multipart state and restore jobs are persisted locally. ETags are never used as content hashes. S3 checksums supplement, not replace, GlacierFS hashes.
 
 PREPARE builds and validates packs, uploads and verifies packs, then uploads capsules, immutable directory/snapshot manifests, and a catalog generation. COMMIT writes the immutable commit record, conditionally publishes the root pointer, then commits local SQL state. Orphaned prepared objects remain inert and can be reconciled.
 

@@ -1,4 +1,4 @@
-# GlacierPack implementation progress
+# GlacierFS implementation progress
 
 This report tracks verified implementation status. Unchecked items are not claimed complete.
 
@@ -28,7 +28,7 @@ This report tracks verified implementation status. Unchecked items are not claim
 
 - [x] Clean remote-catalog import preserves snapshot identity and namespace checksums; capsule-only rebuild is explicitly physical-only (covered by the 3 passing workflow tests).
 - [x] Restore planner/manager tested on the local backend: fail-fast cold read, Glacier request, standalone record-range extraction, deduplicated download, and no-overwrite behavior passed (5 workflow tests total).
-- [x] Metadata pack audit maps missing packs to affected paths; verified mirror failover restores after primary loss and survives catalog reimport (7 workflow tests total). Automatic replica repair remains.
+- [x] Metadata pack audit maps missing packs to affected paths; verified mirror failover restores after primary loss and survives catalog reimport (7 workflow tests total). Verified replica repair is covered separately below.
 - [ ] Clean-machine AWS disaster-recovery exercise executed.
 
 ## Stage 5 — S3 hot cache
@@ -53,7 +53,7 @@ This report tracks verified implementation status. Unchecked items are not claim
 - [x] Persistent job/move state supports crash resume and idempotent re-execution; conditional SQL migration rejects stale locations atomically.
 - [x] Migrated catalog generations omit old packs while non-retained parent manifests remain namespace tombstones; retained-snapshot restore and clean reimport pass.
 - [x] Guarded reclamation verifies replacements, retention, minimum duration/grace, and approval token, then removes primary/replica/capsule versions and delete markers. Obsolete content is marked pending and old packs remain failed audit records.
-- [x] Two compaction integration tests cover early/UNKNOWN gating, injected-upload failure/resume, idempotency, historical restore, clean reimport, approval checks, version cleanup, and repeat deletion. Live AWS reclamation was not performed.
+- [x] Three compaction integration tests cover early/UNKNOWN gating, exact negative-savings rejection and unpriced resume, injected-upload failure/resume, idempotency, historical restore, clean reimport, approval checks, version cleanup, and repeat deletion. Live AWS reclamation was not performed.
 
 ## Packet planner, integration, and compression
 
@@ -61,6 +61,22 @@ This report tracks verified implementation status. Unchecked items are not claim
 - [x] Conservative Decider / importance-scanner manifests drive both backup and planning, with source/capacity/class/path validation and explicit skipped-file/byte metrics.
 - [x] Multi-stage non-root Docker packaging, ignore rules, Compose convenience configuration, and FUSE documentation added. No Docker runtime is installed here, so the image is not claimed built.
 - [x] Opt-in same-pack dictionary compression uses authenticated earlier-record references, measured size selection, bounded base dictionaries, catalog/compaction persistence, and dependent range restoration. Three dictionary integration tests pass alongside the full suite.
+
+## Customization and large-dataset scaling
+
+- [x] Git baseline committed on local `main` as `f63ebd5`; subsequent scalability work remains in the same checkout.
+- [x] Optional Decider JSON manifest, read-only inventory DB, and DB + classification support added; DB-only mode preserves everything without inventing classifications.
+- [x] Independent ordered text/JSON/CSV include/exclude rules and direct glob patterns added, with efficient prefix lookup and skip metrics.
+- [x] Configurable bounded hashing, pack-building, and hot-upload parallelism added with deterministic multi-worker backup/restore tests.
+- [x] New generations use bincode envelopes and immutable snapshot references with JSON decode compatibility and authenticated recovery hydration.
+
+## Approved recovery and throughput improvements
+
+- [x] Resumable backup checkpoints bind dataset, source, selection, catalog root, and resolved policy identity. Resume compares a fresh complete source scan before reusing matching pack artifacts; changed source or policy starts a new job. Filesystem checkpoint paths use byte storage.
+- [x] Exact compaction previews measure replacement bytes and first-year savings before migration and persist the result in the job record.
+- [x] Verified replica repair authenticates every record and full-pack hash, uploads an immutable replacement/capsule, resumes pending publication, cleans scratch on success/failure, and requires confirmed primary absence without `--force`. Completed snapshot commit timestamps are preserved.
+- [x] Restore creates restricted directories with temporary owner access and applies final directory modes and mtimes deepest-first after all descendants are present.
+- [x] `archive_upload_concurrency` adds bounded independent archive uploads with ordered catalog commits; the default remains `1`.
 
 ## Final optimization review
 
@@ -70,9 +86,34 @@ This report tracks verified implementation status. Unchecked items are not claim
 - [x] Dictionary compression reopens verified plaintext for dictionary encoding and is selected only after raw and independent-Zstandard comparisons. No optimization is allowed to weaken file atomicity, authentication, retention, or recovery.
 - [ ] Production-scale benchmarks and profiling remain future validation; no claim of global optimality is made from unit-test evidence.
 
+## Complete approved improvement batch
+
+- [x] Recovery uses authenticated directory nodes with incremental import and on-demand Merkle-style path proofs; multipart resume is bound to full generation identity.
+- [x] Five local recovery drills verify file/record counts, hashes, time, requests, and bytes with explicit `UNKNOWN` local cost. No live AWS drill was run.
+- [x] Unix byte paths and symlink targets have lossless reversible encoding and collision tests; Linux filesystem execution is platform-gated on macOS.
+- [x] Shared bounded compression spools, adaptive I/O controls, and coalesced verified restore ranges are measured in reports.
+- [x] Classification streaming, persistent search indexes, opt-in periodically verified scan reuse, binary-index compression, SQLCipher page sizing, and record caps are implemented.
+- [x] Deterministic benchmark profiles, exact-plan pricing, scheduled integrity budgets, and recoverable per-dataset profiles are implemented.
+- [x] Versioned status envelopes and errors, S3-compatible endpoint configuration, optional OpenTelemetry, and hashed `config-explain` artifacts are implemented.
+
+## XL multi-pack files
+
+- [x] Configurable target-size splitting (20 GiB default) with deterministic ordered part manifests, forward/back references, per-part and whole-file hashes, and ordinary-file atomicity preserved.
+- [x] XL manifests are embedded in encrypted binary indexes, SQLCipher inventories, catalog generations, and capsules. Complete part sets are required before content becomes archived-and-verified.
+- [x] Restore assembles parts into a temporary spool and verifies the whole file before output; missing/corrupt parts produce no partial destination.
+- [x] XL backup resume, deduplication, clean remote recovery, capsule-only recovery, and effective per-part compression pass. Individual XL part compaction is blocked to preserve the series invariant.
+
+## Application and bundle naming
+
+- [x] Application renamed to `glacierfs`; GlacierPack remains the bundle format with `glacierpack/v1` domains unchanged.
+- [x] New archive objects use `.gcp`; existing `.gpk` objects remain readable through cataloged keys.
+- [x] `GLACIERFS_*` environment names are preferred, with legacy variables and `.glacierpack` homes supported as fallbacks. CLI tests cover both naming generations.
+
 ## Stage 8 — Final validation
 
-- [x] Formatting, full unit/local integration suite, correctness-focused Clippy gate, and optimized release build pass: 81 tests, 0 failures on 2026-11-27.
+- [x] Full debug suite passes: 141 tests, 0 failures on 2026-11-29, including the checkpoint and restricted-directory regression tests.
+- [x] Optimized release suite passes: 141 tests, 0 failures on 2026-11-29. The optional `telemetry` feature also compiles.
+- [x] The documented lint gate `cargo clippy --all-targets -- -D warnings -A clippy::pedantic` and `cargo fmt --check` pass on 2026-11-29. Additionally denying the pedantic group reports style/cast diagnostics and is not claimed clean.
 - [ ] Large-data, millions-of-files, crash/concurrency, real Linux FUSE, security review, and live AWS cost/disaster-recovery validation completed.
 
 ## Environment limitations

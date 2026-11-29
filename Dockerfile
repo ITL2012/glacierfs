@@ -14,13 +14,13 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates fuse3 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --home-dir /var/lib/glacierpack glacierpack \
-    && mkdir -p /var/lib/glacierpack /data /reports \
-    && chown -R glacierpack:glacierpack /var/lib/glacierpack /reports
-COPY --from=build /build/target/release/glacierpack /usr/local/bin/glacierpack
-USER glacierpack
-WORKDIR /var/lib/glacierpack
-ENV GLACIERPACK_CONFIG=/var/lib/glacierpack/config.toml
-VOLUME ["/var/lib/glacierpack", "/data", "/reports"]
-ENTRYPOINT ["glacierpack"]
+    && useradd --system --uid 10001 --home-dir /var/lib/glacierfs glacierfs \
+    && mkdir -p /var/lib/glacierfs /data /reports \
+    && chown -R glacierfs:glacierfs /var/lib/glacierfs /reports
+COPY --from=build /build/target/release/glacierfs /usr/local/bin/glacierfs
+USER glacierfs
+WORKDIR /var/lib/glacierfs
+ENV GLACIERPACK_CONFIG=/var/lib/glacierfs/config.toml
+VOLUME ["/var/lib/glacierfs", "/data", "/reports"]
+ENTRYPOINT ["glacierfs"]
 CMD ["--help"]

@@ -1,11 +1,11 @@
-use glacierpack::compaction::{
+use glacierfs::compaction::{
     CompactionPolicy, execute_compaction, plan_compaction, prepare_compaction,
 };
-use glacierpack::config::Config;
-use glacierpack::keys::Keyring;
-use glacierpack::recovery::{import_remote_catalog, load_latest_catalog};
-use glacierpack::storage::{LocalStorage, ObjectRef, ObjectStorage, op};
-use glacierpack::{backup, catalog};
+use glacierfs::config::Config;
+use glacierfs::keys::Keyring;
+use glacierfs::recovery::{import_remote_catalog, load_latest_catalog};
+use glacierfs::storage::{LocalStorage, ObjectRef, ObjectStorage, op};
+use glacierfs::{backup, catalog};
 use sha2::Digest;
 use std::fs;
 use tempfile::TempDir;
@@ -139,15 +139,15 @@ async fn evacuation_resumes_and_preserves_live_history_without_rewriting_old_pac
     assert_eq!(repeated.new_pack_ids, report.new_pack_ids);
 
     let plan =
-        glacierpack::restore::plan_restore(&catalog, &storage, first.snapshot_id, Some("keep.txt"))
+        glacierfs::restore::plan_restore(&catalog, &storage, first.snapshot_id, Some("keep.txt"))
             .await
             .unwrap();
-    let options = glacierpack::restore::RestoreOptions::from_config(
+    let options = glacierfs::restore::RestoreOptions::from_config(
         &config.restore,
         config.encryption.scratch_directory.clone(),
     )
     .unwrap();
-    glacierpack::restore::execute_restore(
+    glacierfs::restore::execute_restore(
         &catalog,
         &storage,
         &keys,
@@ -193,7 +193,7 @@ async fn evacuation_resumes_and_preserves_live_history_without_rewriting_old_pac
     config.retention.allow_gc_execute = true;
     config.retention.gc_approval_token = Some("approved-test-token".into());
     assert!(
-        glacierpack::compaction::delete_compacted_pack(
+        glacierfs::compaction::delete_compacted_pack(
             &catalog,
             &storage,
             &config,
@@ -204,7 +204,7 @@ async fn evacuation_resumes_and_preserves_live_history_without_rewriting_old_pac
         .await
         .is_err()
     );
-    let deleted = glacierpack::compaction::delete_compacted_pack(
+    let deleted = glacierfs::compaction::delete_compacted_pack(
         &catalog,
         &storage,
         &config,
@@ -226,7 +226,7 @@ async fn evacuation_resumes_and_preserves_live_history_without_rewriting_old_pac
         catalog.get_pack(old_pack.pack_id).unwrap().state,
         catalog::PackState::Failed
     );
-    let repeated_delete = glacierpack::compaction::delete_compacted_pack(
+    let repeated_delete = glacierfs::compaction::delete_compacted_pack(
         &catalog,
         &storage,
         &config,
@@ -241,6 +241,104 @@ async fn evacuation_resumes_and_preserves_live_history_without_rewriting_old_pac
         catalog.required_pack_ids(second.snapshot_id).unwrap(),
         report.new_pack_ids
     );
+}
+
+#[tokio::test]
+async fn exact_preview_blocks_negative_savings_before_migration() {
+    let root = TempDir::new().unwrap();
+    let (config, keys, catalog, storage) = setup(&root);
+    let source = root.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    let keep = b"keep".repeat(100);
+    let obsolete = b"obsolete".repeat(100);
+    fs::write(source.join("keep.txt"), &keep).unwrap();
+    fs::write(source.join("obsolete.txt"), &obsolete).unwrap();
+    let dataset = catalog.create_dataset("docs", None, None).unwrap();
+    let first =
+        glacierfs::backup::backup_path(&catalog, &keys, &storage, &config, dataset, &source)
+            .await
+            .unwrap();
+    let old_pack = catalog.list_packs().unwrap().remove(0);
+    fs::remove_file(source.join("obsolete.txt")).unwrap();
+    let second =
+        glacierfs::backup::backup_path(&catalog, &keys, &storage, &config, dataset, &source)
+            .await
+            .unwrap();
+    catalog.delete_snapshot(first.snapshot_id).unwrap();
+    let keep_sha: [u8; 32] = sha2::Sha256::digest(&keep).into();
+    let keep_record = catalog
+        .list_pack_records(old_pack.pack_id)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.plaintext_sha256 == keep_sha)
+        .unwrap();
+    let job = prepare_compaction(
+        &catalog,
+        &storage,
+        &config,
+        None,
+        &policy(),
+        old_pack.pack_id,
+    )
+    .await
+    .unwrap();
+    let mut strict = policy();
+    strict.require_positive_first_year_savings = true;
+    let error = glacierfs::compaction::execute_compaction_with_review(
+        &catalog,
+        &keys,
+        &storage,
+        &config,
+        job.job_id,
+        Some(&complete_pricing()),
+        &strict,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("not positive"));
+    assert_eq!(
+        catalog
+            .get_content(keep_record.content_id)
+            .unwrap()
+            .location
+            .unwrap()
+            .pack_id,
+        old_pack.pack_id
+    );
+    assert_eq!(
+        glacierfs::compaction::compaction_job_for_pack(&catalog, old_pack.pack_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "evacuated"
+    );
+    let report = execute_compaction(&catalog, &keys, &storage, &config, job.job_id)
+        .await
+        .unwrap();
+    assert!(report.replacement_bytes > 0);
+    assert!(report.measured_first_year_net_savings.is_some());
+    assert_eq!(
+        catalog.required_pack_ids(second.snapshot_id).unwrap(),
+        report.new_pack_ids
+    );
+}
+
+fn complete_pricing() -> glacierfs::cost::RegionalPricing {
+    let mut pricing = glacierfs::cost::RegionalPricing::unknown("us-east-1");
+    pricing.standard_put_per_1000 = Some(0.005);
+    pricing.set_class(
+        glacierfs::model::StorageClass::GlacierDeepArchive,
+        glacierfs::cost::ClassPricing {
+            storage_gb_month: Some(0.00099),
+            put_per_1000: Some(0.05),
+            restore_request_per_1000: Some(0.03),
+            retrieval_bulk_gb: Some(0.0025),
+            retrieval_standard_gb: Some(0.02),
+            retrieval_expedited_gb: None,
+            temporary_restore_gb_month: Some(0.023),
+        },
+    );
+    pricing
 }
 
 #[tokio::test]

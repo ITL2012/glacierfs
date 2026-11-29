@@ -1,10 +1,10 @@
 //! Integration tests for the GPK v1 pack container.
 
-use glacierpack::keys::Keyring;
-use glacierpack::model::{CompressionAlgorithm, FileMetadata};
-use glacierpack::pack::{
+use glacierfs::keys::Keyring;
+use glacierfs::model::{CompressionAlgorithm, FileMetadata};
+use glacierfs::pack::{
     DEFAULT_FRAME_SIZE, GPK_FOOTER_LEN, GPK_HEADER_LEN, GPK_RECORD_HEADER_LEN, PackBuildInput,
-    PackIndex, build_pack, decode_record_bytes, extract_record, read_index, scan_index,
+    PackIndex, PackRecord, build_pack, decode_record_bytes, extract_record, read_index, scan_index,
     verify_pack,
 };
 use sha2::{Digest, Sha256};
@@ -46,6 +46,7 @@ fn make_input(dir: &Path, name: &str, data: &[u8]) -> PackBuildInput {
         plaintext_sha256: sha256(data),
         original_size: data.len() as u64,
         metadata: metadata(),
+        xl_part: None,
     }
 }
 
@@ -104,7 +105,7 @@ fn build(
     inputs: &[PackBuildInput],
     level: i32,
     frame: usize,
-) -> (PathBuf, glacierpack::pack::BuiltPack) {
+) -> (PathBuf, glacierfs::pack::BuiltPack) {
     let path = dir.join(format!("{}.gpk", Uuid::new_v4()));
     let built = build_pack(&path, inputs, keys, level, frame).expect("pack build should succeed");
     (path, built)
@@ -349,6 +350,138 @@ fn truncation_is_detected() {
 }
 
 #[test]
+fn metadata_compression_and_page_size_options_are_measured_and_readable() {
+    let dir = TempDir::new().unwrap();
+    let vault = Uuid::new_v4();
+    let keys = keyring(vault, 36);
+    let make_inputs = || {
+        (0..32)
+            .map(|index| make_input(dir.path(), &format!("meta-{index}.bin"), &vec![7_u8; 4096]))
+            .collect::<Vec<_>>()
+    };
+    let (compressed_path, compressed) = build(dir.path(), &keys, &make_inputs(), 3, 4096);
+    assert!(compressed.binary_index_compressed);
+    assert!(compressed.binary_index_bytes > 0);
+    assert!(compressed.database_bytes > 0);
+    let raw_path = dir.path().join("raw-index.gpk");
+    let raw = glacierfs::pack::build_pack_with_dictionary_and_spools(
+        &raw_path,
+        &make_inputs(),
+        &keys,
+        3,
+        4096,
+        false,
+        &std::collections::BTreeMap::new(),
+        None,
+        1,
+        glacierfs::pack::PackMetadataOptions {
+            compress_binary_index: false,
+            sqlite_page_size: 1024,
+        },
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(!raw.binary_index_compressed);
+    assert!(compressed.binary_index_bytes < raw.binary_index_bytes);
+    assert_eq!(
+        verify_pack(&compressed_path, &keys).unwrap(),
+        compressed.index
+    );
+    assert_eq!(verify_pack(&raw_path, &keys).unwrap(), raw.index);
+}
+
+#[test]
+fn ordinary_index_bincode_remains_legacy_compatible() {
+    #[derive(serde::Serialize)]
+    struct LegacyIndex {
+        pack_id: Uuid,
+        vault_id: Uuid,
+        created_unix: i64,
+        records: Vec<PackRecord>,
+        total_plaintext_bytes: u64,
+        total_compressed_bytes: u64,
+        total_encrypted_bytes: u64,
+        pack_checksum: [u8; 32],
+    }
+
+    let dir = TempDir::new().unwrap();
+    let vault = Uuid::new_v4();
+    let keys = keyring(vault, 35);
+    let input = make_input(dir.path(), "legacy.bin", b"legacy");
+    let (_, built) = build(dir.path(), &keys, &[input], 3, 4096);
+    let legacy = LegacyIndex {
+        pack_id: built.index.pack_id,
+        vault_id: built.index.vault_id,
+        created_unix: built.index.created_unix,
+        records: built.index.records.clone(),
+        total_plaintext_bytes: built.index.total_plaintext_bytes,
+        total_compressed_bytes: built.index.total_compressed_bytes,
+        total_encrypted_bytes: built.index.total_encrypted_bytes,
+        pack_checksum: built.index.pack_checksum,
+    };
+    let old_bytes = bincode::serde::encode_to_vec(&legacy, bincode::config::standard()).unwrap();
+    let new_bytes =
+        bincode::serde::encode_to_vec(&built.index, bincode::config::standard()).unwrap();
+    assert!(new_bytes.len() > old_bytes.len());
+    let (decoded, _): (PackIndex, usize) =
+        bincode::serde::decode_from_slice(&old_bytes, bincode::config::standard()).unwrap();
+    assert_eq!(decoded, built.index);
+    assert!(decoded.xl_manifest.is_none());
+}
+
+#[test]
+fn xl_manifest_bincode_round_trip_isolated() {
+    let manifest = glacierfs::pack::XlPackManifest {
+        series_id: Uuid::new_v4(),
+        whole_file_sha256: [7; 32],
+        whole_file_size: 42,
+        part: glacierfs::pack::XlPart {
+            part_index: 0,
+            part_count: 1,
+        },
+        part_offset: 0,
+        part_plaintext_sha256: [8; 32],
+        required_packs: Vec::new(),
+    };
+    let bytes =
+        bincode::serde::encode_to_vec(Some(manifest.clone()), bincode::config::standard()).unwrap();
+    let (decoded, _): (Option<glacierfs::pack::XlPackManifest>, usize) =
+        bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    assert_eq!(decoded, Some(manifest));
+}
+
+#[test]
+fn xl_index_bincode_round_trip_isolated() {
+    let manifest = glacierfs::pack::XlPackManifest {
+        series_id: Uuid::new_v4(),
+        whole_file_sha256: [7; 32],
+        whole_file_size: 42,
+        part: glacierfs::pack::XlPart {
+            part_index: 0,
+            part_count: 1,
+        },
+        part_offset: 0,
+        part_plaintext_sha256: [8; 32],
+        required_packs: Vec::new(),
+    };
+    let index = PackIndex {
+        pack_id: Uuid::new_v4(),
+        vault_id: Uuid::new_v4(),
+        created_unix: 1,
+        records: Vec::new(),
+        total_plaintext_bytes: 0,
+        total_compressed_bytes: 0,
+        total_encrypted_bytes: 0,
+        pack_checksum: [9; 32],
+        xl_manifest: Some(manifest),
+    };
+    let bytes = bincode::serde::encode_to_vec(&index, bincode::config::standard()).unwrap();
+    let (decoded, _): (PackIndex, usize) =
+        bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+    assert_eq!(decoded, index);
+}
+
+#[test]
 fn index_loss_still_allows_sequential_reconstruction() {
     let dir = TempDir::new().unwrap();
     let vault = Uuid::new_v4();
@@ -447,7 +580,7 @@ fn extraction_refuses_to_overwrite() {
     fs::write(&dest, b"pre-existing").unwrap();
     let error = extract_record(&pack, &keys, &index.records[0], &dest).unwrap_err();
     assert!(
-        matches!(error, glacierpack::Error::UnsafeOperation(_)),
+        matches!(error, glacierfs::Error::UnsafeOperation(_)),
         "unexpected error: {error:?}"
     );
     assert_eq!(fs::read(&dest).unwrap(), b"pre-existing");
@@ -464,7 +597,7 @@ fn source_that_does_not_match_its_declared_digest_is_rejected() {
     let path = dir.path().join("rejected.gpk");
     let error = build_pack(&path, &[input], &keys, 3, DEFAULT_FRAME_SIZE).unwrap_err();
     assert!(
-        matches!(error, glacierpack::Error::Integrity(_)),
+        matches!(error, glacierfs::Error::Integrity(_)),
         "unexpected error: {error:?}"
     );
     assert!(!path.exists());

@@ -1,11 +1,12 @@
-# GlacierPack
+# GlacierFS
 
-GlacierPack is a Rust backup filesystem for Amazon S3 Glacier. It stores complete files in immutable, independently recoverable `.gpk` packs, deduplicates whole files by SHA-256 and size, encrypts data and metadata client-side, and keeps independent recovery metadata outside the local catalog.
+GlacierFS is a Rust backup filesystem for Amazon S3 Glacier. It stores ordinary files and recoverable XL series in immutable GlacierPack bundles (`.gcp` for new objects, with legacy `.gpk` objects still supported), deduplicates whole files by SHA-256 and size, encrypts data and metadata client-side, and keeps independent recovery metadata outside the local catalog.
 
 ## Safety model
 
-- A logical file is one recovery unit and is never split across ordinary packs.
+- An ordinary logical file is one recovery unit and is never split across ordinary packs. Files larger than the configured target use an explicit XL series: every part has its own authenticated record, every part pack carries an encrypted manifest with all sibling pack IDs, and restore verifies the whole-file SHA-256 before exposing output.
 - Packs and completed snapshot manifests are immutable; modifications create new records and packs.
+- Interrupted backups rescan and compare the complete current source manifest before reusing matching pack checkpoints; dataset or policy changes start a new job. Independent replicas can be verified and used for immutable repair with `repair-pack --execute`. Compaction review measures replacement costs before migration.
 - File data uses streaming Zstandard compression when it saves space and framed XChaCha20-Poly1305 encryption.
 - Every pack includes an encrypted binary index and an encrypted SQLCipher inventory. A fixed footer supports bounded index discovery, and sequential record scanning can recover after index damage.
 - Encrypted S3 Standard capsules, encrypted catalog generations, and conditional catalog-root commits provide independent recovery paths.
@@ -34,11 +35,11 @@ Linux FUSE requires a working `/dev/fuse`, permission to mount, and `fusermount`
 Use separate buckets for archive, hot content, and metadata in the same Region. Configure bucket versioning, encryption, Block Public Access, lifecycle rules, and optional Object Lock deliberately; `init` does not change bucket settings.
 
 ```sh
-read -s GLACIERPACK_RECOVERY_PASSPHRASE
-export GLACIERPACK_RECOVERY_PASSPHRASE
+read -s GLACIERFS_RECOVERY_PASSPHRASE
+export GLACIERFS_RECOVERY_PASSPHRASE
 
-glacierpack init \
-  --home "$HOME/.glacierpack" \
+glacierfs init \
+  --home "$HOME/.glacierfs" \
   --region us-east-1 \
   --archive-bucket my-archive \
   --cache-bucket my-hot-cache \
@@ -47,15 +48,17 @@ glacierpack init \
 
 Keep `offline-recovery-bundle.json` and its passphrase separately from the computer and from each other. The configuration and SQLCipher catalog do not contain AWS secret keys or the vault master key. AWS credentials come from named profiles, environment providers, IAM roles, or supported credential processes.
 
+The application is named `glacierfs`; GlacierPack is the bundle format. New environment variables use `GLACIERFS_*`, while legacy `GLACIERPACK_*` variables and an existing `~/.glacierpack` home are accepted as fallbacks. New pack objects use `.gcp`; existing `.gpk` objects remain readable through their cataloged keys.
+
 ## Backup and restore
 
 ```sh
-glacierpack profile /path/to/data --output /path/to/profile.json
-glacierpack backup /path/to/data --dataset documents
-glacierpack snapshots --dataset documents
-glacierpack find report --dataset documents
-glacierpack restore-plan SNAPSHOT_UUID --path documents/report.pdf
-glacierpack restore SNAPSHOT_UUID \
+glacierfs profile /path/to/data --output /path/to/profile.json
+glacierfs backup /path/to/data --dataset documents
+glacierfs snapshots --dataset documents
+glacierfs find report --dataset documents
+glacierfs restore-plan SNAPSHOT_UUID --path documents/report.pdf
+glacierfs restore SNAPSHOT_UUID \
   --path documents/report.pdf \
   --destination /path/to/new-restore-directory \
   --execute
@@ -70,19 +73,47 @@ Every command supports `--json`. See [operations](docs/OPERATIONS.md) for all co
 `packet-plan` indexes a filesystem without uploading and shows logical/unique bytes, duplicate savings, per-pack file lists, compressed/encrypted sizes, pack overhead, Glacier metadata, and net savings:
 
 ```sh
-glacierpack packet-plan /path/to/data --exact --dictionary \
+glacierfs packet-plan /path/to/data --exact --dictionary \
   --output /path/to/packet-plan.json
 ```
 
-Files are ordered by the selected similarity policy and then accumulated into packs until the target byte/file limit; oversized files receive dedicated packs. Estimated mode measures independent Zstandard output and approximates index overhead. Exact mode builds and verifies temporary encrypted packs and deletes them. `--similarity type-and-size` groups related formats and sizes; `--similarity content-simhash` adds bounded first/middle/last content sampling. `--dictionary` enables opt-in same-pack Zstandard dictionaries, used only when strictly smaller than independent compression. Similarity ordering improves the chance of a useful base dictionary but does not change whole-file atomicity. Dictionary references never cross pack boundaries, and restore downloads the required base record first.
+Files are ordered by the selected similarity policy and then accumulated into packs until the target byte/file limit. The default target is 20 GiB. Files larger than the target are split into XL parts with ordered offsets, forward/back references, per-part hashes, and a complete required-pack manifest in both the encrypted binary index and SQLCipher inventory. Ordinary files remain file-atomic. Estimated mode measures independent Zstandard output and approximates index overhead. Exact mode builds and verifies temporary encrypted packs and deletes them. `--similarity type-and-size` groups related formats and sizes; `--similarity content-simhash` adds bounded first/middle/last content sampling. `--dictionary` enables opt-in same-pack Zstandard dictionaries, used only when strictly smaller than independent compression. Dictionary references never cross pack boundaries or XL parts. Restore downloads every required part and verifies the assembled whole file before creating the destination.
 
 A Decider / `importance-scanner` manifest can drive both planning and backup with `--decider-manifest`; see [the integration guide](docs/INTEGRATION.md). Docker instructions are in [docs/DOCKER.md](docs/DOCKER.md).
+
+Zstandard compression runs over a complete ordinary file or XL part before the 1 MiB encryption frames are applied; compression does not reset at every frame. XL parts use independent compression rather than cross-pack dictionaries, so losing one part is detected rather than silently producing a partial file. Whole-series compaction is currently blocked: individual XL part packs are never evacuated as ordinary records.
+
+## Custom selection and scaling
+
+Decider is optional. Use independent text/JSON/CSV include/exclude lists, direct glob rules, a Decider JSON manifest, or Decider's read-only `inventory.db` with optional classifications. See [CUSTOMIZATION.md](docs/CUSTOMIZATION.md) for selection syntax and [PERFORMANCE.md](docs/PERFORMANCE.md) for worker tuning and large-dataset guidance.
+
+```toml
+[performance]
+hash_workers = 0
+pack_workers = 1
+hot_upload_concurrency = 4
+```
+
+Hashing, pack construction, and hot uploads have bounded parallel workers. Namespace aggregation and catalog commits remain ordered and deterministic. Adaptive I/O can reduce workers on slow media, and bounded shared spools can reuse compression between hot staging and packs. New metadata generations contain references and encrypted directory nodes, so clean recovery imports namespaces incrementally rather than hydrating every flat manifest.
+
+All 24 independently reviewed improvements have been implemented, including streaming recovery with path proofs, multipart identity manifests, measurable local recovery drills, lossless Unix byte paths, streamed classifications, indexed search, opt-in periodically verified scan reuse, metadata compression, deterministic benchmarks, exact-plan pricing, scheduled integrity budgets, per-dataset profiles, versioned status output, S3-compatible endpoints, optional OpenTelemetry, and hashed `config-explain` reports. See [FUTURE_IMPROVEMENTS.md](docs/FUTURE_IMPROVEMENTS.md), [OPERATIONS.md](docs/OPERATIONS.md), and [CUSTOMIZATION.md](docs/CUSTOMIZATION.md).
+
+## Measurement and policy review
+
+```sh
+glacierfs benchmark /path/to/new-benchmark-root --profile all
+glacierfs recovery-drill /path/to/new-drill-root
+glacierfs integrity-audit --mode scheduled --dataset documents
+glacierfs config-explain /path/to/data --dataset documents --exact
+```
+
+Benchmarks and recovery drills create only isolated fixtures and label their backend `local-test-only`. Full integrity verification requires an explicit restore budget. `config-explain` hashes the resolved configuration and reports selection, pack layout, costs with `UNKNOWN` preserved, restore assumptions, IAM actions, retention effects, and deletion exposure without changing buckets or deleting data. `--status-schema` adds a versioned output envelope, and `--status-events` emits stage/durability transitions on stderr.
 
 ## Costs
 
 ```sh
-glacierpack optimize-packing --profile /path/to/profile.json
-glacierpack optimize-packing \
+glacierfs optimize-packing --profile /path/to/profile.json
+glacierfs optimize-packing \
   --profile /path/to/profile.json \
   --fetch-pricing
 ```
@@ -94,8 +125,8 @@ glacierpack optimize-packing \
 On a clean computer, provide the non-secret vault configuration, AWS access, the offline recovery bundle, and its passphrase:
 
 ```sh
-glacierpack catalog-rebuild
-glacierpack snapshots --dataset documents
+glacierfs catalog-rebuild
+glacierfs snapshots --dataset documents
 ```
 
 If the remote catalog pointer is unavailable, `catalog-rebuild` falls back to per-pack capsules. Capsule-only recovery is explicitly **physical inventory reconstruction**, not a claim of historical logical snapshot recovery. Use `--capsules-only` to request that mode deliberately.

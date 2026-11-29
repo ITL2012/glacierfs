@@ -30,7 +30,8 @@ impl SnapshotNamespace {
         paths.insert(PathBuf::new(), 1_u64);
         for (index, entry) in entries.into_iter().enumerate() {
             let inode = index as u64 + 2;
-            let path = PathBuf::from(&entry.path);
+            let path = crate::path_encoding::decode_logical_path(&entry.path)
+                .expect("catalog namespace contains a valid encoded path");
             let parent_path = path.parent().unwrap_or(Path::new("")).to_path_buf();
             let parent = paths.get(&parent_path).copied().unwrap_or(1);
             let name = path.file_name().unwrap_or_default().to_os_string();
@@ -192,7 +193,8 @@ mod linux {
                 &restore_root,
                 &options,
             ))?;
-            let plaintext = restore_root.join(&node.entry.path);
+            let plaintext =
+                restore_root.join(crate::path_encoding::decode_logical_path(&node.entry.path)?);
             let content = self.catalog.get_content(content_id)?;
             if self.config.cache.populate_hot_on_restore {
                 self.block(self.cache.put_hot_file(
@@ -447,7 +449,7 @@ mod linux {
                 &mountpoint,
                 &[
                     MountOption::RO,
-                    MountOption::FSName("glacierpack".into()),
+                    MountOption::FSName("glacierfs".into()),
                     MountOption::AutoUnmount,
                     MountOption::DefaultPermissions,
                 ],

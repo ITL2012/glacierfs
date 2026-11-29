@@ -19,6 +19,7 @@ const HASH_BUFFER_SIZE: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileProfile {
     /// Path relative to the profiled root, never an absolute source path.
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub path: PathBuf,
     /// Number of bytes actually read while hashing the file.
     pub size: u64,
@@ -31,6 +32,7 @@ pub struct DuplicateGroup {
     pub sha256: [u8; 32],
     pub file_count: u64,
     pub deduplicated_bytes: u64,
+    #[serde(with = "crate::path_encoding::pathbuf_vec_serde")]
     pub paths: Vec<PathBuf>,
 }
 
@@ -54,6 +56,7 @@ pub struct SmallFileCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryProfile {
     /// Relative directory path. The empty path is the profiled root.
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub path: PathBuf,
     /// Aggregate including all descendant directories.
     pub file_count: u64,

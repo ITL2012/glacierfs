@@ -1,12 +1,12 @@
-use glacierpack::catalog::Catalog;
-use glacierpack::config::Config;
-use glacierpack::keys::Keyring;
-use glacierpack::model::{CompressionAlgorithm, FileMetadata};
-use glacierpack::pack::{
+use glacierfs::catalog::Catalog;
+use glacierfs::config::Config;
+use glacierfs::keys::Keyring;
+use glacierfs::model::{CompressionAlgorithm, FileMetadata};
+use glacierfs::pack::{
     PackBuildInput, build_pack, build_pack_with_dictionary, extract_record, extract_record_range,
     extract_record_range_with_dictionary, read_index, scan_index, verify_pack,
 };
-use glacierpack::storage::LocalStorage;
+use glacierfs::storage::LocalStorage;
 use sha2::{Digest, Sha256};
 use std::fs;
 use tempfile::TempDir;
@@ -34,6 +34,7 @@ fn input(root: &TempDir, name: &str, data: &[u8]) -> PackBuildInput {
         plaintext_sha256: Sha256::digest(data).into(),
         original_size: data.len() as u64,
         metadata: metadata(),
+        xl_part: None,
     }
 }
 
@@ -102,7 +103,7 @@ fn dependent_range_requires_the_verified_base_dictionary() {
     let base = &built.index.records[0];
     let base_plaintext = root.path().join("base-plaintext");
     extract_record(&path, &keys, base, &base_plaintext).unwrap();
-    let dictionary = glacierpack::restore::read_dictionary_tail(&base_plaintext).unwrap();
+    let dictionary = glacierfs::restore::read_dictionary_tail(&base_plaintext).unwrap();
     let dependent = built
         .index
         .records
@@ -159,7 +160,7 @@ async fn backup_restore_downloads_dictionary_dependencies() {
     }
     let dataset = catalog.create_dataset("dictionary", None, None).unwrap();
     let backup =
-        glacierpack::backup::backup_path(&catalog, &keys, &storage, &config, dataset, &source)
+        glacierfs::backup::backup_path(&catalog, &keys, &storage, &config, dataset, &source)
             .await
             .unwrap();
     assert!(backup.dictionary_compressed_files > 0);
@@ -172,16 +173,16 @@ async fn backup_restore_downloads_dictionary_dependencies() {
             .any(|record| record.dictionary_record_id.is_some())
     );
 
-    let plan = glacierpack::restore::plan_restore(&catalog, &storage, backup.snapshot_id, None)
+    let plan = glacierfs::restore::plan_restore(&catalog, &storage, backup.snapshot_id, None)
         .await
         .unwrap();
     assert!(!plan.packs[0].dictionary_records.is_empty());
-    let options = glacierpack::restore::RestoreOptions::from_config(
+    let options = glacierfs::restore::RestoreOptions::from_config(
         &config.restore,
         config.encryption.scratch_directory.clone(),
     )
     .unwrap();
-    glacierpack::restore::execute_restore(
+    glacierfs::restore::execute_restore(
         &catalog,
         &storage,
         &keys,

@@ -7,12 +7,14 @@ use crate::model::{CompressionAlgorithm, EncryptionAlgorithm, FileMetadata, GPK_
 use crate::{Error, Result};
 use crc32fast::Hasher as Crc32;
 use rusqlite::{Connection, params};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{Builder as TempBuilder, NamedTempFile};
 use uuid::Uuid;
@@ -32,6 +34,7 @@ pub struct PackBuildInput {
     pub plaintext_sha256: [u8; 32],
     pub original_size: u64,
     pub metadata: FileMetadata,
+    pub xl_part: Option<XlPart>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,160 @@ pub struct PackRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XlPart {
+    pub part_index: u32,
+    pub part_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XlPackReference {
+    pub pack_id: Uuid,
+    pub record_id: Uuid,
+    pub part_index: u32,
+    pub part_offset: u64,
+    pub part_length: u64,
+    pub previous_pack_id: Option<Uuid>,
+    pub next_pack_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlPackManifest {
+    pub series_id: Uuid,
+    pub whole_file_sha256: [u8; 32],
+    pub whole_file_size: u64,
+    pub part: XlPart,
+    pub part_offset: u64,
+    pub part_plaintext_sha256: [u8; 32],
+    pub required_packs: Vec<XlPackReference>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct XlPackManifestData {
+    series_id: Uuid,
+    whole_file_sha256: [u8; 32],
+    whole_file_size: u64,
+    part: XlPart,
+    part_offset: u64,
+    part_plaintext_sha256: [u8; 32],
+    required_packs: Vec<XlPackReference>,
+}
+
+impl From<&XlPackManifest> for XlPackManifestData {
+    fn from(manifest: &XlPackManifest) -> Self {
+        Self {
+            series_id: manifest.series_id,
+            whole_file_sha256: manifest.whole_file_sha256,
+            whole_file_size: manifest.whole_file_size,
+            part: manifest.part.clone(),
+            part_offset: manifest.part_offset,
+            part_plaintext_sha256: manifest.part_plaintext_sha256,
+            required_packs: manifest.required_packs.clone(),
+        }
+    }
+}
+
+impl From<XlPackManifestData> for XlPackManifest {
+    fn from(data: XlPackManifestData) -> Self {
+        Self {
+            series_id: data.series_id,
+            whole_file_sha256: data.whole_file_sha256,
+            whole_file_size: data.whole_file_size,
+            part: data.part,
+            part_offset: data.part_offset,
+            part_plaintext_sha256: data.part_plaintext_sha256,
+            required_packs: data.required_packs,
+        }
+    }
+}
+
+impl Serialize for XlPackManifest {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let data = XlPackManifestData::from(self);
+        serializer.serialize_str(&serde_json::to_string(&data).map_err(serde::ser::Error::custom)?)
+    }
+}
+
+impl<'de> Deserialize<'de> for XlPackManifest {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        let data: XlPackManifestData =
+            serde_json::from_str(&text).map_err(serde::de::Error::custom)?;
+        Ok(data.into())
+    }
+}
+
+impl XlPackManifest {
+    pub fn current(&self) -> Result<&XlPackReference> {
+        self.required_packs
+            .get(self.part.part_index as usize)
+            .filter(|reference| reference.part_index == self.part.part_index)
+            .ok_or_else(|| Error::Integrity("XL current part reference is missing".into()))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.part.part_count == 0
+            || self.part.part_index >= self.part.part_count
+            || self.required_packs.len() != self.part.part_count as usize
+        {
+            return Err(Error::Integrity(
+                "XL part count or reference count is invalid".into(),
+            ));
+        }
+        let mut expected_offset = 0_u64;
+        for (index, reference) in self.required_packs.iter().enumerate() {
+            if reference.part_index as usize != index
+                || reference.part_offset != expected_offset
+                || reference.part_length == 0
+                || reference.previous_pack_id
+                    != index
+                        .checked_sub(1)
+                        .map(|previous| self.required_packs[previous].pack_id)
+                || reference.next_pack_id
+                    != self.required_packs.get(index + 1).map(|next| next.pack_id)
+            {
+                return Err(Error::Integrity(
+                    "XL required-pack chain is incomplete or noncontiguous".into(),
+                ));
+            }
+            expected_offset = expected_offset
+                .checked_add(reference.part_length)
+                .ok_or_else(|| Error::Integrity("XL file size overflow".into()))?;
+        }
+        if expected_offset != self.whole_file_size {
+            return Err(Error::Integrity(
+                "XL part lengths do not equal the whole-file size".into(),
+            ));
+        }
+        let current = self.current()?;
+        if current.part_offset != self.part_offset {
+            return Err(Error::Integrity("XL current part offset mismatch".into()));
+        }
+        Ok(())
+    }
+
+    pub fn validate_record(&self, record: &PackRecord) -> Result<()> {
+        self.validate()?;
+        let current = self.current()?;
+        if record.record_id != current.record_id
+            || record.content_id != self.series_id
+            || record.original_size != current.part_length
+            || record.plaintext_sha256 != self.part_plaintext_sha256
+        {
+            return Err(Error::Integrity(
+                "XL manifest does not match its current record".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackIndex {
     pub pack_id: Uuid,
     pub vault_id: Uuid,
@@ -60,18 +217,218 @@ pub struct PackIndex {
     pub total_compressed_bytes: u64,
     pub total_encrypted_bytes: u64,
     pub pack_checksum: [u8; 32],
+    pub xl_manifest: Option<XlPackManifest>,
 }
 
-#[derive(Debug, Clone)]
+impl Serialize for PackIndex {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("PackIndex", 9)?;
+        state.serialize_field("pack_id", &self.pack_id)?;
+        state.serialize_field("vault_id", &self.vault_id)?;
+        state.serialize_field("created_unix", &self.created_unix)?;
+        state.serialize_field("records", &self.records)?;
+        state.serialize_field("total_plaintext_bytes", &self.total_plaintext_bytes)?;
+        state.serialize_field("total_compressed_bytes", &self.total_compressed_bytes)?;
+        state.serialize_field("total_encrypted_bytes", &self.total_encrypted_bytes)?;
+        state.serialize_field("pack_checksum", &self.pack_checksum)?;
+        state.serialize_field("xl_manifest", &self.xl_manifest)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PackIndex {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct IndexVisitor;
+
+        impl<'de> Visitor<'de> for IndexVisitor {
+            type Value = PackIndex;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a pack index with an optional trailing XL manifest")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> std::result::Result<PackIndex, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                Ok(PackIndex {
+                    pack_id: required(&mut sequence, "pack_id")?,
+                    vault_id: required(&mut sequence, "vault_id")?,
+                    created_unix: required(&mut sequence, "created_unix")?,
+                    records: required(&mut sequence, "records")?,
+                    total_plaintext_bytes: required(&mut sequence, "total_plaintext_bytes")?,
+                    total_compressed_bytes: required(&mut sequence, "total_compressed_bytes")?,
+                    total_encrypted_bytes: required(&mut sequence, "total_encrypted_bytes")?,
+                    pack_checksum: required(&mut sequence, "pack_checksum")?,
+                    xl_manifest: match sequence.next_element::<Option<XlPackManifest>>() {
+                        Ok(value) => value.flatten(),
+                        Err(error) if error.to_string().contains("UnexpectedEnd") => None,
+                        Err(error) => return Err(error),
+                    },
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<PackIndex, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut pack_id = None;
+                let mut vault_id = None;
+                let mut created_unix = None;
+                let mut records = None;
+                let mut total_plaintext_bytes = None;
+                let mut total_compressed_bytes = None;
+                let mut total_encrypted_bytes = None;
+                let mut pack_checksum = None;
+                let mut xl_manifest = None;
+                let mut xl_manifest_seen = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "pack_id" => set(&mut pack_id, map.next_value()?)?,
+                        "vault_id" => set(&mut vault_id, map.next_value()?)?,
+                        "created_unix" => set(&mut created_unix, map.next_value()?)?,
+                        "records" => set(&mut records, map.next_value()?)?,
+                        "total_plaintext_bytes" => {
+                            set(&mut total_plaintext_bytes, map.next_value()?)?
+                        }
+                        "total_compressed_bytes" => {
+                            set(&mut total_compressed_bytes, map.next_value()?)?
+                        }
+                        "total_encrypted_bytes" => {
+                            set(&mut total_encrypted_bytes, map.next_value()?)?
+                        }
+                        "pack_checksum" => set(&mut pack_checksum, map.next_value()?)?,
+                        "xl_manifest" => {
+                            if xl_manifest_seen {
+                                return Err(serde::de::Error::custom(
+                                    "duplicate XL manifest field",
+                                ));
+                            }
+                            xl_manifest_seen = true;
+                            xl_manifest = map.next_value()?;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(PackIndex {
+                    pack_id: pack_id.ok_or_else(|| serde::de::Error::missing_field("pack_id"))?,
+                    vault_id: vault_id
+                        .ok_or_else(|| serde::de::Error::missing_field("vault_id"))?,
+                    created_unix: created_unix
+                        .ok_or_else(|| serde::de::Error::missing_field("created_unix"))?,
+                    records: records.ok_or_else(|| serde::de::Error::missing_field("records"))?,
+                    total_plaintext_bytes: total_plaintext_bytes
+                        .ok_or_else(|| serde::de::Error::missing_field("total_plaintext_bytes"))?,
+                    total_compressed_bytes: total_compressed_bytes
+                        .ok_or_else(|| serde::de::Error::missing_field("total_compressed_bytes"))?,
+                    total_encrypted_bytes: total_encrypted_bytes
+                        .ok_or_else(|| serde::de::Error::missing_field("total_encrypted_bytes"))?,
+                    pack_checksum: pack_checksum
+                        .ok_or_else(|| serde::de::Error::missing_field("pack_checksum"))?,
+                    xl_manifest,
+                })
+            }
+        }
+
+        fn required<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
+            sequence: &mut A,
+            field: &'static str,
+        ) -> std::result::Result<T, A::Error> {
+            sequence
+                .next_element()?
+                .ok_or_else(|| serde::de::Error::missing_field(field))
+        }
+
+        fn set<T, E: serde::de::Error>(
+            slot: &mut Option<T>,
+            value: T,
+        ) -> std::result::Result<(), E> {
+            if slot.replace(value).is_some() {
+                return Err(E::custom("duplicate pack index field"));
+            }
+            Ok(())
+        }
+
+        deserializer.deserialize_struct(
+            "PackIndex",
+            &[
+                "pack_id",
+                "vault_id",
+                "created_unix",
+                "records",
+                "total_plaintext_bytes",
+                "total_compressed_bytes",
+                "total_encrypted_bytes",
+                "pack_checksum",
+                "xl_manifest",
+            ],
+            IndexVisitor,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PackMetadataOptions {
+    pub compress_binary_index: bool,
+    pub sqlite_page_size: u32,
+}
+
+impl PackMetadataOptions {
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            compress_binary_index: config.packing.compress_binary_index,
+            sqlite_page_size: config.packing.sqlite_page_size,
+        }
+    }
+
+    fn validate(self) -> Result<()> {
+        if !matches!(
+            self.sqlite_page_size,
+            512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536
+        ) {
+            return Err(Error::Configuration("invalid SQLCipher page size".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Default for PackMetadataOptions {
+    fn default() -> Self {
+        Self {
+            compress_binary_index: true,
+            sqlite_page_size: 4096,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuiltPack {
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub path: PathBuf,
     pub index: PackIndex,
     pub file_size: u64,
     /// SHA-256 of every pack byte before the fixed footer.
     pub full_pack_checksum: [u8; 32],
+    #[serde(default)]
+    pub binary_index_bytes: u64,
+    #[serde(default)]
+    pub database_bytes: u64,
+    #[serde(default)]
+    pub binary_index_compressed: bool,
 }
 
 const INDEX_AAD: &[u8] = b"glacierpack/v1/pack-index";
+const INDEX_AAD_ZSTD: &[u8] = b"glacierpack/v1/pack-index-zstd";
+const INDEX_MAGIC_ZSTD: &[u8; 8] = b"GPKIXZ2\0";
 const METADATA_AAD_PREFIX: &[u8] = b"glacierpack/v1/record-metadata";
 const MAX_INDEX_PLAINTEXT: usize = 64 * 1024 * 1024;
 const MAX_METADATA_PLAINTEXT: usize = 16 * 1024 * 1024;
@@ -102,6 +459,7 @@ struct RecordHeader {
     encryption: EncryptionAlgorithm,
     key_version: u32,
     dictionary_record_id: Option<Uuid>,
+    xl_part: Option<XlPart>,
 }
 
 impl RecordHeader {
@@ -126,6 +484,11 @@ impl RecordHeader {
         if let Some(dictionary_id) = self.dictionary_record_id {
             bytes[192..208].copy_from_slice(dictionary_id.as_bytes());
         }
+        if let Some(part) = &self.xl_part {
+            put_u32(&mut bytes, 208, part.part_index)?;
+            put_u32(&mut bytes, 212, part.part_count)?;
+            put_u32(&mut bytes, 216, 1)?;
+        }
         let mut checksum = Crc32::new();
         checksum.update(&bytes[..220]);
         put_u32(&mut bytes, 220, checksum.finalize())?;
@@ -147,9 +510,6 @@ impl RecordHeader {
             2 => CompressionAlgorithm::ZstdDictionary,
             other => return Err(Error::Unsupported(format!("compression algorithm {other}"))),
         };
-        if bytes[208..220].iter().any(|byte| *byte != 0) {
-            return Err(invalid("record header reserved bytes are nonzero"));
-        }
         let dictionary_record_id = if bytes[192..208].iter().all(|byte| *byte == 0) {
             None
         } else {
@@ -164,6 +524,28 @@ impl RecordHeader {
                 "record dictionary reference and compression mode disagree",
             ));
         }
+        let xl_part = match get_u32(bytes, 216)? {
+            0 => {
+                if get_u32(bytes, 208)? != 0 || get_u32(bytes, 212)? != 0 {
+                    return Err(invalid("record header reserved bytes are nonzero"));
+                }
+                None
+            }
+            1 => {
+                if dictionary_record_id.is_some() {
+                    return Err(invalid("XL records cannot use dictionary compression"));
+                }
+                let part = XlPart {
+                    part_index: get_u32(bytes, 208)?,
+                    part_count: get_u32(bytes, 212)?,
+                };
+                if part.part_count == 0 || part.part_index >= part.part_count {
+                    return Err(invalid("XL part index exceeds the part count"));
+                }
+                Some(part)
+            }
+            _ => return Err(Error::Unsupported("XL record header flag".into())),
+        };
         let encryption = match bytes[185] {
             0 => EncryptionAlgorithm::XChaCha20Poly1305,
             other => return Err(Error::Unsupported(format!("encryption algorithm {other}"))),
@@ -249,6 +631,7 @@ impl RecordHeader {
             encryption,
             key_version: get_u32(bytes, 188)?,
             dictionary_record_id,
+            xl_part,
         })
     }
 }
@@ -263,6 +646,7 @@ struct Footer {
     database_sha256: [u8; 32],
     pack_checksum: [u8; 32],
     record_count: u64,
+    sqlite_page_size: u32,
 }
 
 impl Footer {
@@ -279,6 +663,7 @@ impl Footer {
         bytes[80..112].copy_from_slice(&self.database_sha256);
         bytes[112..144].copy_from_slice(&self.pack_checksum);
         put_u64(&mut bytes, 144, self.record_count)?;
+        put_u32(&mut bytes, 152, self.sqlite_page_size)?;
         let mut checksum = Crc32::new();
         checksum.update(&bytes[..252]);
         put_u32(&mut bytes, 252, checksum.finalize())?;
@@ -314,6 +699,10 @@ impl Footer {
             database_sha256,
             pack_checksum,
             record_count: get_u64(bytes, 144)?,
+            sqlite_page_size: match get_u32(bytes, 152)? {
+                0 => 4096,
+                size => size,
+            },
         })
     }
 }
@@ -671,36 +1060,65 @@ fn write_record_body(
     Ok(())
 }
 
+fn copy_payload_to_temp(
+    source_path: &Path,
+    dir: &Path,
+    prefix: &str,
+    controller: Option<Arc<crate::io_control::IoController>>,
+    workers: usize,
+) -> Result<(NamedTempFile, [u8; 32], u64)> {
+    let mut output = TempBuilder::new()
+        .prefix(prefix)
+        .tempfile_in(dir)
+        .map_err(Error::IoDirect)?;
+    let mut source = File::open(source_path).map_err(|e| Error::io(source_path, e))?;
+    let mut sink: Box<dyn Write> = if let Some(controller) = controller {
+        Box::new(crate::io_control::ControlledWriter::new(
+            output.as_file_mut(),
+            controller,
+            workers,
+        ))
+    } else {
+        Box::new(output.as_file_mut())
+    };
+    let (digest, size) =
+        copy_and_hash(&mut source, &mut sink).map_err(|e| Error::io(source_path, e))?;
+    drop(sink);
+    output.as_file_mut().sync_all().map_err(Error::IoDirect)?;
+    Ok((output, digest, size))
+}
+
 fn prepare_payload(
     input: &PackBuildInput,
     compression_level: i32,
     dir: &Path,
     dictionary: Option<(Uuid, &[u8])>,
+    shared: Option<&crate::spool::CompressionSpool>,
+    io_controller: Option<Arc<crate::io_control::IoController>>,
+    io_workers: usize,
 ) -> Result<PreparedPayload> {
-    let mut raw = TempBuilder::new()
-        .prefix("gpk-raw")
-        .tempfile_in(dir)
-        .map_err(Error::IoDirect)?;
-    let mut source =
-        File::open(&input.source_path).map_err(|e| Error::io(&input.source_path, e))?;
-    let (raw_sha, raw_size) = {
-        let mut sink = raw.as_file_mut();
-        copy_and_hash(&mut source, &mut sink).map_err(|e| Error::io(&input.source_path, e))?
-    };
-    if raw_sha != input.plaintext_sha256 {
+    let shared = shared.filter(|spool| {
+        spool.matches(
+            input.content_id,
+            input.plaintext_sha256,
+            input.original_size,
+            compression_level,
+        )
+    });
+    let plaintext_path = shared.map_or(input.source_path.as_path(), |spool| spool.raw_path());
+    let (raw, raw_sha, raw_size) = copy_payload_to_temp(
+        plaintext_path,
+        dir,
+        "gpk-raw",
+        io_controller.clone(),
+        io_workers,
+    )?;
+    if raw_sha != input.plaintext_sha256 || raw_size != input.original_size {
         return Err(Error::Integrity(format!(
-            "source file {} does not match its declared plaintext SHA-256",
+            "source file {} does not match its declared plaintext identity",
             input.source_path.display()
         )));
     }
-    if raw_size != input.original_size {
-        return Err(Error::Integrity(format!(
-            "source file {} does not match its declared size",
-            input.source_path.display()
-        )));
-    }
-    raw.as_file_mut().sync_all().map_err(Error::IoDirect)?;
-
     let mut best = PreparedPayload {
         spool: raw,
         size: raw_size,
@@ -709,38 +1127,69 @@ fn prepare_payload(
         dictionary_record_id: None,
     };
     if compression_level > 0 && input.original_size > 0 {
-        let mut compressed = TempBuilder::new()
-            .prefix("gpk-zstd")
-            .tempfile_in(dir)
-            .map_err(Error::IoDirect)?;
-        best.spool
-            .as_file_mut()
-            .seek(SeekFrom::Start(0))
-            .map_err(Error::IoDirect)?;
-        zstd::stream::copy_encode(
-            best.spool.as_file_mut(),
-            compressed.as_file_mut(),
-            compression_level,
-        )
-        .map_err(Error::IoDirect)?;
-        compressed
-            .as_file_mut()
-            .sync_all()
-            .map_err(Error::IoDirect)?;
-        let size = compressed
-            .as_file()
-            .metadata()
-            .map_err(Error::IoDirect)?
-            .len();
-        if size < best.size {
-            let digest = hash_file(&mut compressed)?;
-            best = PreparedPayload {
-                spool: compressed,
-                size,
-                sha256: digest,
-                algorithm: CompressionAlgorithm::Zstd,
-                dictionary_record_id: None,
+        if let Some(spool) = shared {
+            if let (Some(path), Some(size), Some(digest)) = (
+                spool.compressed_path(),
+                spool.compressed_size,
+                spool.compressed_sha256,
+            ) {
+                let (compressed, actual_digest, actual_size) = copy_payload_to_temp(
+                    path,
+                    dir,
+                    "gpk-zstd-shared",
+                    io_controller.clone(),
+                    io_workers,
+                )?;
+                if actual_digest != digest || actual_size != size {
+                    return Err(Error::Integrity("shared compressed payload changed".into()));
+                }
+                best = PreparedPayload {
+                    spool: compressed,
+                    size,
+                    sha256: digest,
+                    algorithm: CompressionAlgorithm::Zstd,
+                    dictionary_record_id: None,
+                };
+            }
+        } else {
+            let mut compressed = TempBuilder::new()
+                .prefix("gpk-zstd")
+                .tempfile_in(dir)
+                .map_err(Error::IoDirect)?;
+            best.spool
+                .as_file_mut()
+                .seek(SeekFrom::Start(0))
+                .map_err(Error::IoDirect)?;
+            let writer: Box<dyn Write> = if let Some(controller) = io_controller.clone() {
+                Box::new(crate::io_control::ControlledWriter::new(
+                    compressed.as_file_mut(),
+                    controller,
+                    io_workers,
+                ))
+            } else {
+                Box::new(compressed.as_file_mut())
             };
+            zstd::stream::copy_encode(best.spool.as_file_mut(), writer, compression_level)
+                .map_err(Error::IoDirect)?;
+            compressed
+                .as_file_mut()
+                .sync_all()
+                .map_err(Error::IoDirect)?;
+            let size = compressed
+                .as_file()
+                .metadata()
+                .map_err(Error::IoDirect)?
+                .len();
+            if size < best.size {
+                let digest = hash_file(&mut compressed)?;
+                best = PreparedPayload {
+                    spool: compressed,
+                    size,
+                    sha256: digest,
+                    algorithm: CompressionAlgorithm::Zstd,
+                    dictionary_record_id: None,
+                };
+            }
         }
         if let Some((dictionary_id, dictionary_bytes)) = dictionary {
             let mut compressed = TempBuilder::new()
@@ -748,9 +1197,18 @@ fn prepare_payload(
                 .tempfile_in(dir)
                 .map_err(Error::IoDirect)?;
             let mut dictionary_input =
-                File::open(&input.source_path).map_err(|e| Error::io(&input.source_path, e))?;
+                File::open(plaintext_path).map_err(|e| Error::io(plaintext_path, e))?;
+            let writer: Box<dyn Write> = if let Some(controller) = io_controller.clone() {
+                Box::new(crate::io_control::ControlledWriter::new(
+                    compressed.as_file_mut(),
+                    controller,
+                    io_workers,
+                ))
+            } else {
+                Box::new(compressed.as_file_mut())
+            };
             let mut encoder = zstd::stream::write::Encoder::with_dictionary(
-                compressed.as_file_mut(),
+                writer,
                 compression_level,
                 dictionary_bytes,
             )
@@ -828,6 +1286,84 @@ pub fn build_pack_with_dictionary(
     frame_size: usize,
     dictionary_enabled: bool,
 ) -> Result<BuiltPack> {
+    build_pack_with_dictionary_and_spools(
+        output_path,
+        inputs,
+        keyring,
+        compression_level,
+        frame_size,
+        dictionary_enabled,
+        &BTreeMap::new(),
+        None,
+        1,
+        PackMetadataOptions::default(),
+        &BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_pack_with_dictionary_and_spools(
+    output_path: &Path,
+    inputs: &[PackBuildInput],
+    keyring: &Keyring,
+    compression_level: i32,
+    frame_size: usize,
+    dictionary_enabled: bool,
+    spools: &BTreeMap<Uuid, Arc<crate::spool::CompressionSpool>>,
+    io_controller: Option<Arc<crate::io_control::IoController>>,
+    io_workers: usize,
+    metadata_options: PackMetadataOptions,
+    xl_manifests: &BTreeMap<Uuid, XlPackManifest>,
+) -> Result<BuiltPack> {
+    metadata_options.validate()?;
+    let xl_manifest = match inputs {
+        [input] => {
+            let manifest = if let Some(part) = input.xl_part.as_ref() {
+                let mut matches = xl_manifests.values().filter(|manifest| {
+                    manifest.series_id == input.content_id
+                        && manifest.part.part_index == part.part_index
+                });
+                let first = matches.next();
+                if matches.next().is_some() {
+                    return Err(Error::Integrity("duplicate XL part manifests".into()));
+                }
+                first.cloned()
+            } else {
+                None
+            };
+            if let Some(manifest) = &manifest {
+                if manifest.series_id != input.content_id {
+                    return Err(Error::Integrity("XL series identity mismatch".into()));
+                }
+                manifest.validate()?;
+                if dictionary_enabled {
+                    return Err(Error::Unsupported(
+                        "XL parts do not use same-pack dictionary compression".into(),
+                    ));
+                }
+            } else if xl_manifests
+                .values()
+                .any(|manifest| manifest.series_id == input.content_id)
+            {
+                return Err(Error::Integrity(
+                    "an XL part cannot be inserted as an ordinary record".into(),
+                ));
+            }
+            manifest
+        }
+        _ => {
+            if inputs.iter().any(|input| {
+                xl_manifests
+                    .values()
+                    .any(|manifest| manifest.series_id == input.content_id)
+            }) {
+                return Err(Error::Integrity(
+                    "an XL pack must contain exactly one part record".into(),
+                ));
+            }
+            None
+        }
+    };
     validate_frame_size(frame_size)?;
     if !(-7..=22).contains(&compression_level) {
         return Err(Error::Configuration(
@@ -849,7 +1385,12 @@ pub fn build_pack_with_dictionary(
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     fs::create_dir_all(&parent).map_err(|e| Error::io(&parent, e))?;
 
-    let pack_id = Uuid::new_v4();
+    let xl_ids = xl_manifest
+        .as_ref()
+        .map(|manifest| manifest.current())
+        .transpose()?
+        .map(|reference| (reference.pack_id, reference.record_id));
+    let pack_id = xl_ids.map_or_else(Uuid::new_v4, |(pack_id, _)| pack_id);
     let vault_id = keyring.vault_id();
     let created_unix = now_unix();
 
@@ -875,7 +1416,9 @@ pub fn build_pack_with_dictionary(
     };
 
     for (input_index, input) in inputs.iter().enumerate() {
-        let record_id = if input_index == 0 {
+        let record_id = if let Some((_, record_id)) = xl_ids {
+            record_id
+        } else if input_index == 0 {
             base_record_id.unwrap_or_else(Uuid::new_v4)
         } else {
             Uuid::new_v4()
@@ -886,7 +1429,15 @@ pub fn build_pack_with_dictionary(
         } else {
             None
         };
-        let mut prepared = prepare_payload(input, compression_level, &parent, dictionary)?;
+        let mut prepared = prepare_payload(
+            input,
+            compression_level,
+            &parent,
+            dictionary,
+            spools.get(&input.content_id).map(Arc::as_ref),
+            io_controller.clone(),
+            io_workers,
+        )?;
         let metadata_bytes = bin_encode(&input.metadata)?;
         if metadata_bytes.len() > MAX_METADATA_PLAINTEXT {
             return Err(invalid("file metadata exceeds the supported size"));
@@ -924,6 +1475,7 @@ pub fn build_pack_with_dictionary(
             encryption: EncryptionAlgorithm::XChaCha20Poly1305,
             key_version: u32::from(ENCRYPTION_VERSION),
             dictionary_record_id: prepared.dictionary_record_id,
+            xl_part: xl_manifest.as_ref().map(|manifest| manifest.part.clone()),
         };
         let header_bytes = header.encode()?;
         let record_offset = GPK_HEADER_LEN as u64 + records_length;
@@ -1007,18 +1559,43 @@ pub fn build_pack_with_dictionary(
         total_compressed_bytes: total_compressed,
         total_encrypted_bytes: total_encrypted,
         pack_checksum: content_checksum,
+        xl_manifest,
     };
+    if let Some(manifest) = &index.xl_manifest {
+        manifest.validate_record(&index.records[0])?;
+    }
 
     let index_plaintext = bin_encode(&index)?;
     if index_plaintext.len() > MAX_INDEX_PLAINTEXT {
         return Err(invalid("pack index exceeds the supported size"));
     }
+    let compressed_candidate =
+        if metadata_options.compress_binary_index && !index_plaintext.is_empty() {
+            Some(zstd::bulk::compress(&index_plaintext, 3).map_err(Error::IoDirect)?)
+        } else {
+            None
+        };
+    let compressed_index = compressed_candidate
+        .as_ref()
+        .is_some_and(|compressed| compressed.len() < index_plaintext.len());
     let index_nonce = random_nonce();
     let index_key = keyring.pack_index_key(pack_id);
-    let index_ciphertext = seal(&index_key, &index_nonce, INDEX_AAD, &index_plaintext)?;
-    let mut index_envelope = Vec::with_capacity(NONCE_LEN + index_ciphertext.len());
-    index_envelope.extend_from_slice(&index_nonce);
-    index_envelope.extend_from_slice(&index_ciphertext);
+    let index_envelope = if compressed_index {
+        let compressed = compressed_candidate.expect("compressed index candidate exists");
+        let ciphertext = seal(&index_key, &index_nonce, INDEX_AAD_ZSTD, &compressed)?;
+        let mut envelope =
+            Vec::with_capacity(INDEX_MAGIC_ZSTD.len() + NONCE_LEN + ciphertext.len());
+        envelope.extend_from_slice(INDEX_MAGIC_ZSTD);
+        envelope.extend_from_slice(&index_nonce);
+        envelope.extend_from_slice(&ciphertext);
+        envelope
+    } else {
+        let ciphertext = seal(&index_key, &index_nonce, INDEX_AAD, &index_plaintext)?;
+        let mut envelope = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        envelope.extend_from_slice(&index_nonce);
+        envelope.extend_from_slice(&ciphertext);
+        envelope
+    };
     let index_length = index_envelope.len() as u64;
     let index_sha256 = sha256(&index_envelope);
     out.write_all(&index_envelope).map_err(Error::IoDirect)?;
@@ -1035,6 +1612,7 @@ pub fn build_pack_with_dictionary(
         index_sha256,
         &index,
         keyring,
+        metadata_options.sqlite_page_size,
     )?;
     if database_bytes.len() > MAX_DATABASE_CIPHERTEXT {
         return Err(invalid("pack database exceeds the supported size"));
@@ -1054,6 +1632,7 @@ pub fn build_pack_with_dictionary(
         database_sha256,
         pack_checksum,
         record_count,
+        sqlite_page_size: metadata_options.sqlite_page_size,
     };
     out.write_all(&footer.encode()?).map_err(Error::IoDirect)?;
     out.as_file_mut().flush().map_err(Error::IoDirect)?;
@@ -1075,9 +1654,13 @@ pub fn build_pack_with_dictionary(
         index,
         file_size,
         full_pack_checksum: pack_checksum,
+        binary_index_bytes: index_length,
+        database_bytes: database_length,
+        binary_index_compressed: compressed_index,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_database(
     pack_id: Uuid,
     vault_id: Uuid,
@@ -1086,6 +1669,7 @@ fn build_database(
     index_sha256: [u8; 32],
     index: &PackIndex,
     keyring: &Keyring,
+    sqlite_page_size: u32,
 ) -> Result<Vec<u8>> {
     let dir = TempBuilder::new()
         .prefix("gpk-db")
@@ -1096,6 +1680,7 @@ fn build_database(
     let key = keyring.pack_database_key(pack_id);
     let hex_key = hex::encode(&key[..]);
     connection.execute_batch(&format!("PRAGMA key = \"x'{hex_key}'\";"))?;
+    connection.execute_batch(&format!("PRAGMA cipher_page_size = {sqlite_page_size};"))?;
     let check: String = connection.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
     if check != "ok" {
         return Err(Error::Integrity(format!(
@@ -1162,6 +1747,22 @@ fn build_database(
             ),
         ],
     )?;
+    if let Some(manifest) = &index.xl_manifest {
+        connection.execute(
+            "INSERT INTO xl_manifests (id, series_id, whole_sha256, whole_size, part_index, part_count, \
+             part_offset, part_sha256, required_json) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                manifest.series_id.to_string(),
+                manifest.whole_file_sha256.as_slice(),
+                i64::try_from(manifest.whole_file_size).unwrap_or(i64::MAX),
+                i64::from(manifest.part.part_index),
+                i64::from(manifest.part.part_count),
+                i64::try_from(manifest.part_offset).unwrap_or(i64::MAX),
+                manifest.part_plaintext_sha256.as_slice(),
+                serde_json::to_string(&manifest.required_packs)?,
+            ],
+        )?;
+    }
     let check: String = connection.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
     if check != "ok" {
         return Err(Error::Integrity(format!(
@@ -1209,6 +1810,17 @@ CREATE TABLE pack_protection (
     index_encrypted INTEGER NOT NULL,
     database_encrypted INTEGER NOT NULL
 );
+CREATE TABLE xl_manifests (
+    id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+    series_id TEXT NOT NULL,
+    whole_sha256 BLOB NOT NULL,
+    whole_size INTEGER NOT NULL,
+    part_index INTEGER NOT NULL,
+    part_count INTEGER NOT NULL,
+    part_offset INTEGER NOT NULL,
+    part_sha256 BLOB NOT NULL,
+    required_json TEXT NOT NULL
+);
 ";
 
 fn open_pack(pack_path: &Path) -> Result<(File, u64)> {
@@ -1254,7 +1866,15 @@ fn read_layout(file: &mut File, size: u64) -> Result<PackLayout> {
             "pack header and footer disagree about the record count",
         ));
     }
-    if footer.index_length > (MAX_INDEX_PLAINTEXT + NONCE_LEN + AUTH_TAG_LEN) as u64 {
+    if !matches!(
+        footer.sqlite_page_size,
+        512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536
+    ) {
+        return Err(invalid("pack database page size is invalid"));
+    }
+    if footer.index_length
+        > (MAX_INDEX_PLAINTEXT + INDEX_MAGIC_ZSTD.len() + NONCE_LEN + AUTH_TAG_LEN) as u64
+    {
         return Err(invalid("pack index exceeds the supported size"));
     }
     if footer.database_length > MAX_DATABASE_CIPHERTEXT as u64 {
@@ -1271,12 +1891,27 @@ fn decode_index_envelope(
     if envelope.len() < NONCE_LEN + AUTH_TAG_LEN {
         return Err(invalid("pack index envelope is truncated"));
     }
-    let (nonce_bytes, ciphertext) = envelope.split_at(NONCE_LEN);
-    let nonce: [u8; NONCE_LEN] = nonce_bytes
-        .try_into()
-        .map_err(|_| invalid("pack index nonce"))?;
     let key = keyring.pack_index_key(header.pack_id);
-    let plaintext = open(&key, &nonce, INDEX_AAD, ciphertext)?;
+    let plaintext = if let Some(envelope) = envelope.strip_prefix(INDEX_MAGIC_ZSTD) {
+        if envelope.len() < NONCE_LEN + AUTH_TAG_LEN {
+            return Err(invalid("compressed pack index envelope is truncated"));
+        }
+        let (nonce_bytes, ciphertext) = envelope.split_at(NONCE_LEN);
+        let nonce: [u8; NONCE_LEN] = nonce_bytes
+            .try_into()
+            .map_err(|_| invalid("pack index nonce"))?;
+        let compressed = open(&key, &nonce, INDEX_AAD_ZSTD, ciphertext)?;
+        Zeroizing::new(
+            zstd::bulk::decompress(&compressed, MAX_INDEX_PLAINTEXT)
+                .map_err(|_| invalid("compressed pack index cannot be decompressed"))?,
+        )
+    } else {
+        let (nonce_bytes, ciphertext) = envelope.split_at(NONCE_LEN);
+        let nonce: [u8; NONCE_LEN] = nonce_bytes
+            .try_into()
+            .map_err(|_| invalid("pack index nonce"))?;
+        open(&key, &nonce, INDEX_AAD, ciphertext)?
+    };
     if plaintext.len() > MAX_INDEX_PLAINTEXT {
         return Err(invalid("pack index exceeds the supported size"));
     }
@@ -1385,6 +2020,7 @@ pub fn scan_index(pack_path: &Path) -> Result<PackIndex> {
         total_compressed_bytes: total_compressed,
         total_encrypted_bytes: total_encrypted,
         pack_checksum,
+        xl_manifest: None,
     })
 }
 
@@ -1870,6 +2506,8 @@ fn verify_database(
     pack_id: Uuid,
     keyring: &Keyring,
     expected_records: usize,
+    sqlite_page_size: u32,
+    xl_manifest: Option<&XlPackManifest>,
 ) -> Result<()> {
     let dir = TempBuilder::new()
         .prefix("gpk-db-verify")
@@ -1881,6 +2519,7 @@ fn verify_database(
     let key = keyring.pack_database_key(pack_id);
     let hex_key = hex::encode(&key[..]);
     connection.execute_batch(&format!("PRAGMA key = \"x'{hex_key}'\";"))?;
+    connection.execute_batch(&format!("PRAGMA cipher_page_size = {sqlite_page_size};"))?;
     let check: String = connection.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
     if check != "ok" {
         return Err(Error::Integrity(format!(
@@ -1894,7 +2533,66 @@ fn verify_database(
             "pack database record count does not match the index".into(),
         ));
     }
+    if let Some(expected) = xl_manifest {
+        let row: (String, Vec<u8>, i64, i64, i64, i64, Vec<u8>, String) = connection.query_row(
+            "SELECT series_id, whole_sha256, whole_size, part_index, part_count, part_offset, part_sha256, required_json \
+             FROM xl_manifests WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )?;
+        let (
+            series,
+            whole_sha,
+            whole_size,
+            part_index,
+            part_count,
+            part_offset,
+            part_sha,
+            required_json,
+        ) = row;
+        let actual = XlPackManifest {
+            series_id: Uuid::parse_str(&series).map_err(|e| Error::Integrity(e.to_string()))?,
+            whole_file_sha256: whole_sha
+                .try_into()
+                .map_err(|_| Error::Integrity("XL database whole hash width".into()))?,
+            whole_file_size: u64::try_from(whole_size)
+                .map_err(|_| Error::Integrity("negative XL whole size".into()))?,
+            part: XlPart {
+                part_index: u32::try_from(part_index)
+                    .map_err(|_| Error::Integrity("invalid XL part index".into()))?,
+                part_count: u32::try_from(part_count)
+                    .map_err(|_| Error::Integrity("invalid XL part count".into()))?,
+            },
+            part_offset: u64::try_from(part_offset)
+                .map_err(|_| Error::Integrity("negative XL part offset".into()))?,
+            part_plaintext_sha256: part_sha
+                .try_into()
+                .map_err(|_| Error::Integrity("XL database part hash width".into()))?,
+            required_packs: serde_json::from_str(&required_json)?,
+        };
+        if actual != *expected {
+            return Err(Error::Integrity(
+                "pack database XL manifest does not match the binary index".into(),
+            ));
+        }
+    }
     Ok(())
+}
+
+pub fn full_pack_checksum(pack_path: &Path) -> Result<[u8; 32]> {
+    let (mut file, size) = open_pack(pack_path)?;
+    hash_range(&mut file, 0, size - GPK_FOOTER_LEN as u64)
 }
 
 /// Verify a complete pack and return its authenticated index.
@@ -1943,6 +2641,12 @@ pub fn verify_pack(pack_path: &Path, keyring: &Keyring) -> Result<PackIndex> {
     if index.records.len() as u64 != layout.footer.record_count {
         return Err(Error::Integrity("pack record count mismatch".into()));
     }
+    if let Some(manifest) = &index.xl_manifest {
+        if index.records.len() != 1 {
+            return Err(Error::Integrity("XL pack must have one part record".into()));
+        }
+        manifest.validate_record(&index.records[0])?;
+    }
 
     let mut dictionaries = std::collections::BTreeMap::new();
     for record in &index.records {
@@ -1966,6 +2670,8 @@ pub fn verify_pack(pack_path: &Path, keyring: &Keyring) -> Result<PackIndex> {
         layout.header.pack_id,
         keyring,
         index.records.len(),
+        layout.footer.sqlite_page_size,
+        index.xl_manifest.as_ref(),
     )?;
     Ok(index)
 }

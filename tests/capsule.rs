@@ -1,9 +1,9 @@
-use glacierpack::capsule::{CapsuleCompression, CapsuleSpec, open_capsule, seal_capsule};
-use glacierpack::catalog::{EntryKind, NamespaceEntry};
-use glacierpack::keys::Keyring;
-use glacierpack::model::{FileMetadata, ProtectionMode, StorageClass};
-use glacierpack::pack::{DEFAULT_FRAME_SIZE, PackBuildInput, build_pack};
-use glacierpack::storage::ObjectRef;
+use glacierfs::capsule::{CapsuleCompression, CapsuleSpec, open_capsule, seal_capsule};
+use glacierfs::catalog::{EntryKind, NamespaceEntry};
+use glacierfs::keys::Keyring;
+use glacierfs::model::{FileMetadata, ProtectionMode, StorageClass};
+use glacierfs::pack::{DEFAULT_FRAME_SIZE, PackBuildInput, build_pack};
+use glacierfs::storage::ObjectRef;
 use sha2::{Digest, Sha256};
 use std::fs;
 use tempfile::TempDir;
@@ -22,7 +22,7 @@ fn metadata() -> FileMetadata {
     }
 }
 
-fn fixture() -> (TempDir, Keyring, glacierpack::pack::BuiltPack, CapsuleSpec) {
+fn fixture() -> (TempDir, Keyring, glacierfs::pack::BuiltPack, CapsuleSpec) {
     let dir = TempDir::new().unwrap();
     let keys = Keyring::from_master(Uuid::new_v4(), [42; 32]);
     let data = b"capsule payload capsule payload capsule payload".repeat(100);
@@ -38,6 +38,7 @@ fn fixture() -> (TempDir, Keyring, glacierpack::pack::BuiltPack, CapsuleSpec) {
             plaintext_sha256: digest,
             original_size: data.len() as u64,
             metadata: metadata(),
+            xl_part: None,
         }],
         &keys,
         3,

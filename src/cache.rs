@@ -448,6 +448,21 @@ impl Cache {
         entry: &LocalEntry,
         source: &Path,
     ) -> Result<()> {
+        self.upload_hot_shared(storage, bucket, prefix, entry, source, None, 3)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_hot_shared(
+        &self,
+        storage: &dyn ObjectStorage,
+        bucket: &str,
+        prefix: &str,
+        entry: &LocalEntry,
+        source: &Path,
+        shared: Option<&crate::spool::CompressionSpool>,
+        compression_level: i32,
+    ) -> Result<()> {
         let encrypted = self
             .config
             .local_directory
@@ -460,7 +475,8 @@ impl Cache {
             entry.content_id,
             entry.plaintext_sha256,
             entry.original_size,
-            3,
+            compression_level,
+            shared,
         )?;
         let object = ObjectRef::new(bucket, format!("{prefix}/content/{}.gph", entry.content_id));
         object.validate()?;
@@ -524,20 +540,70 @@ pub async fn stage_hot_file(
     source: &Path,
     pinned: bool,
 ) -> Result<Option<u64>> {
+    stage_hot_file_with_spool(
+        config,
+        keys,
+        storage,
+        bucket,
+        prefix,
+        content_id,
+        plaintext_sha256,
+        original_size,
+        source,
+        pinned,
+        None,
+        3,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_hot_file_with_spool(
+    config: &CacheConfig,
+    keys: Arc<Keyring>,
+    storage: &dyn ObjectStorage,
+    bucket: &str,
+    prefix: &str,
+    content_id: Uuid,
+    plaintext_sha256: [u8; 32],
+    original_size: u64,
+    source: &Path,
+    pinned: bool,
+    shared: Option<&crate::spool::CompressionSpool>,
+    compression_level: i32,
+) -> Result<Option<u64>> {
     let cache = Cache::new(config.clone(), keys)?;
-    if !cache.put_file(content_id, plaintext_sha256, original_size, source, pinned)? {
+    let plaintext_source = shared
+        .filter(|spool| {
+            spool.matches(
+                content_id,
+                plaintext_sha256,
+                original_size,
+                compression_level,
+            )
+        })
+        .map_or(source, |spool| spool.raw_path());
+    if !cache.put_file(
+        content_id,
+        plaintext_sha256,
+        original_size,
+        plaintext_source,
+        pinned,
+    )? {
         return Ok(None);
     }
     let entry = cache
         .read_entry(content_id)?
         .ok_or_else(|| Error::Integrity("staged cache entry is missing".into()))?;
     cache
-        .upload_hot(
+        .upload_hot_shared(
             storage,
             bucket,
             prefix,
             &entry,
             &cache.data_path(content_id),
+            shared,
+            compression_level,
         )
         .await?;
     let object = ObjectRef::new(bucket, format!("{prefix}/content/{content_id}.gph"));
@@ -632,6 +698,7 @@ impl HotHeader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_hot_file(
     source: &Path,
     destination: &Path,
@@ -640,6 +707,7 @@ fn encode_hot_file(
     plaintext_sha256: [u8; 32],
     original_size: u64,
     compression_level: i32,
+    shared: Option<&crate::spool::CompressionSpool>,
 ) -> Result<u64> {
     if destination.exists() {
         return Err(Error::UnsafeOperation(
@@ -649,26 +717,51 @@ fn encode_hot_file(
     let parent = destination
         .parent()
         .ok_or_else(|| Error::Configuration("hot cache output has no parent directory".into()))?;
-    let mut compressed = tempfile::Builder::new()
-        .prefix("gpk-hot-zstd")
-        .tempfile_in(parent)
-        .map_err(Error::IoDirect)?;
-    {
-        let input = File::open(source).map_err(|e| Error::io(source, e))?;
-        zstd::stream::copy_encode(input, compressed.as_file_mut(), compression_level)
-            .map_err(|e| Error::io(source, e))?;
-    }
-    let compressed_size = compressed
-        .as_file()
-        .metadata()
-        .map_err(Error::IoDirect)?
-        .len();
-    let use_compression = compressed_size < original_size;
-    let payload_size = if use_compression {
-        compressed_size
+    let shared = shared.filter(|spool| {
+        spool.matches(
+            content_id,
+            plaintext_sha256,
+            original_size,
+            compression_level,
+        )
+    });
+    let mut compressed_spool = None;
+    let (use_compression, payload_path, payload_size) = if let Some(spool) = shared {
+        if let (Some(path), Some(size)) = (spool.compressed_path(), spool.compressed_size) {
+            (true, path.to_path_buf(), size)
+        } else {
+            (false, spool.raw_path().to_path_buf(), original_size)
+        }
     } else {
-        original_size
+        let mut compressed = tempfile::Builder::new()
+            .prefix("gpk-hot-zstd")
+            .tempfile_in(parent)
+            .map_err(Error::IoDirect)?;
+        {
+            let input = File::open(source).map_err(|e| Error::io(source, e))?;
+            zstd::stream::copy_encode(input, compressed.as_file_mut(), compression_level)
+                .map_err(|e| Error::io(source, e))?;
+        }
+        let compressed_size = compressed
+            .as_file()
+            .metadata()
+            .map_err(Error::IoDirect)?
+            .len();
+        let use_compression = compressed_size < original_size;
+        let path = if use_compression {
+            compressed.path().to_path_buf()
+        } else {
+            source.to_path_buf()
+        };
+        let size = if use_compression {
+            compressed_size
+        } else {
+            original_size
+        };
+        compressed_spool = Some(compressed);
+        (use_compression, path, size)
     };
+    let _compressed_spool = compressed_spool;
     let frame_count = if payload_size == 0 {
         1
     } else {
@@ -693,15 +786,8 @@ fn encode_hot_file(
     output
         .write_all(&header_bytes)
         .map_err(|e| Error::io(destination, e))?;
-    let mut input: Box<dyn Read> = if use_compression {
-        compressed
-            .as_file_mut()
-            .seek(SeekFrom::Start(0))
-            .map_err(Error::IoDirect)?;
-        Box::new(compressed.as_file().try_clone().map_err(Error::IoDirect)?)
-    } else {
-        Box::new(File::open(source).map_err(|e| Error::io(source, e))?)
-    };
+    let mut input: Box<dyn Read> =
+        Box::new(File::open(&payload_path).map_err(|e| Error::io(&payload_path, e))?);
     let mut remaining = payload_size;
     for index in 0..frame_count {
         let expected = remaining.min(HOT_FRAME_SIZE as u64) as usize;

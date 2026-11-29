@@ -28,6 +28,7 @@ pub struct PacketPlanOptions {
     pub similarity_policy: SimilarityPolicy,
     pub dictionary_enabled: bool,
     pub accuracy: PlanAccuracy,
+    pub metadata: crate::pack::PackMetadataOptions,
 }
 
 impl PacketPlanOptions {
@@ -41,6 +42,7 @@ impl PacketPlanOptions {
             similarity_policy: config.packing.similarity_policy,
             dictionary_enabled: config.packing.dictionary_enabled,
             accuracy: PlanAccuracy::Estimated,
+            metadata: crate::pack::PackMetadataOptions::from_config(config),
         }
     }
 }
@@ -54,6 +56,8 @@ pub struct PlannedFile {
     pub compressed_size: u64,
     pub compression_algorithm: crate::model::CompressionAlgorithm,
     pub compression_savings_bytes: u64,
+    #[serde(default)]
+    pub xl_part: Option<crate::pack::XlPart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +70,9 @@ pub struct PlannedPack {
     pub encrypted_record_bytes: u64,
     pub total_pack_bytes: u64,
     pub pack_overhead_bytes: u64,
+    pub binary_index_bytes: u64,
+    pub sqlite_inventory_bytes: u64,
+    pub binary_index_compressed: bool,
     pub largest_file_bytes: u64,
 }
 
@@ -89,6 +96,9 @@ pub struct PacketPlanReport {
     pub encrypted_record_bytes: u64,
     pub physical_pack_bytes: u64,
     pub pack_overhead_bytes: u64,
+    pub binary_index_bytes: u64,
+    pub sqlite_inventory_bytes: u64,
+    pub compressed_index_packs: u64,
     pub glacier_metadata_bytes: u64,
     pub billable_archive_bytes: u64,
     pub compression_savings_bytes: u64,
@@ -122,15 +132,25 @@ pub fn plan_packets_with_decider(
     options: &PacketPlanOptions,
     manifest_path: &Path,
 ) -> Result<PacketPlanReport> {
-    let selection = crate::decider::load_selection(manifest_path, None)?;
+    let decider = crate::decider::load_selection(manifest_path, None)?;
+    let selection = crate::selection::Selection::from_decider(&decider);
     plan_packets_inner(config, source, options, Some(&selection))
+}
+
+pub fn plan_packets_with_selection(
+    config: &Config,
+    source: &Path,
+    options: &PacketPlanOptions,
+    selection: &crate::selection::Selection,
+) -> Result<PacketPlanReport> {
+    plan_packets_inner(config, source, options, Some(selection))
 }
 
 fn plan_packets_inner(
     config: &Config,
     source: &Path,
     options: &PacketPlanOptions,
-    selection: Option<&crate::decider::DeciderSelection>,
+    selection: Option<&crate::selection::Selection>,
 ) -> Result<PacketPlanReport> {
     config.validate()?;
     if options.target_pack_size == 0 || options.target_pack_size > options.max_pack_size {
@@ -138,7 +158,12 @@ fn plan_packets_inner(
             "invalid packet-plan target/max size".into(),
         ));
     }
-    let scanned = crate::backup::scan_source_filtered(config.vault.id, source, selection)?;
+    let scanned = crate::backup::scan_source_with_performance(
+        config.vault.id,
+        source,
+        selection,
+        &config.performance,
+    )?;
     let mut unique: BTreeMap<Uuid, PlannedFileBuilder> = BTreeMap::new();
     for entry in &scanned.entries {
         if entry.kind != EntryKind::File {
@@ -166,12 +191,10 @@ fn plan_packets_inner(
             .push(PathBuf::from(&entry.path));
     }
     let files: Vec<ScannedFile> = unique.values().map(|entry| entry.file.clone()).collect();
-    let groups = crate::packing::group_files(
-        &files,
-        options.target_pack_size,
-        options.max_pack_size,
-        options.similarity_policy,
-    )?;
+    let xl_plan = crate::xl::plan_groups(&files, config)?;
+    let groups = xl_plan.groups;
+    let xl_manifests = xl_plan.manifests;
+    let xl_part_files = xl_plan.part_files;
     let exact_scratch = if options.accuracy == PlanAccuracy::ExactTemporaryBuild {
         std::fs::create_dir_all(&config.encryption.scratch_directory)
             .map_err(|e| Error::io(&config.encryption.scratch_directory, e))?;
@@ -194,7 +217,11 @@ fn plan_packets_inner(
             options,
             exact_scratch.as_ref().map(|directory| directory.path()),
             &keys,
+            &xl_manifests,
         )?);
+    }
+    for path in xl_part_files {
+        let _ = std::fs::remove_file(path);
     }
     let compressed_bytes = packs.iter().map(|pack| pack.compressed_bytes).sum::<u64>();
     let physical_pack_bytes = packs.iter().map(|pack| pack.total_pack_bytes).sum::<u64>();
@@ -247,6 +274,12 @@ fn plan_packets_inner(
         encrypted_record_bytes: packs.iter().map(|pack| pack.encrypted_record_bytes).sum(),
         physical_pack_bytes,
         pack_overhead_bytes: physical_pack_bytes.saturating_sub(compressed_bytes),
+        binary_index_bytes: packs.iter().map(|pack| pack.binary_index_bytes).sum(),
+        sqlite_inventory_bytes: packs.iter().map(|pack| pack.sqlite_inventory_bytes).sum(),
+        compressed_index_packs: packs
+            .iter()
+            .filter(|pack| pack.binary_index_compressed)
+            .count() as u64,
         glacier_metadata_bytes,
         billable_archive_bytes,
         compression_savings_bytes: unique_bytes.saturating_sub(compressed_bytes),
@@ -283,10 +316,14 @@ fn plan_pack(
     options: &PacketPlanOptions,
     exact_scratch: Option<&Path>,
     keys: &crate::keys::Keyring,
+    xl_manifests: &BTreeMap<Uuid, crate::pack::XlPackManifest>,
 ) -> Result<PlannedPack> {
     let mut files = Vec::new();
     let mut encrypted_record_bytes = 0_u64;
     let mut total_pack_bytes;
+    let binary_index_bytes;
+    let sqlite_inventory_bytes;
+    let binary_index_compressed;
     if let Some(scratch) = exact_scratch {
         let inputs: Vec<PackBuildInput> = group
             .iter()
@@ -296,16 +333,22 @@ fn plan_pack(
                 plaintext_sha256: file.plaintext_sha256,
                 original_size: file.original_size,
                 metadata: file.metadata.clone(),
+                xl_part: file.xl_part.clone(),
             })
             .collect();
         let path = scratch.join(format!("plan-{plan_index}.gpk"));
-        let built = crate::pack::build_pack_with_dictionary(
+        let built = crate::pack::build_pack_with_dictionary_and_spools(
             &path,
             &inputs,
             keys,
             options.compression_level,
             options.frame_size,
             options.dictionary_enabled,
+            &BTreeMap::new(),
+            None,
+            1,
+            options.metadata,
+            xl_manifests,
         )?;
         crate::pack::verify_pack(&built.path, keys)?;
         if built.file_size > options.max_pack_size {
@@ -325,12 +368,22 @@ fn plan_pack(
                 compression_savings_bytes: record
                     .original_size
                     .saturating_sub(record.compressed_size),
+                xl_part: built
+                    .index
+                    .xl_manifest
+                    .as_ref()
+                    .map(|manifest| manifest.part.clone()),
             });
         }
         encrypted_record_bytes = built.index.total_encrypted_bytes;
         total_pack_bytes = built.file_size;
+        binary_index_bytes = built.binary_index_bytes;
+        sqlite_inventory_bytes = built.database_bytes;
+        binary_index_compressed = built.binary_index_compressed;
     } else {
-        total_pack_bytes = (GPK_HEADER_LEN + GPK_FOOTER_LEN + 4096) as u64;
+        let mut estimated_index_bytes = 40_u64;
+        total_pack_bytes =
+            (GPK_HEADER_LEN + GPK_FOOTER_LEN) as u64 + u64::from(options.metadata.sqlite_page_size);
         for file in &group {
             let compressed_size = estimate_compressed_size(file, options.compression_level)?;
             let builder = &unique[&file.content_id];
@@ -351,6 +404,7 @@ fn plan_pack(
                 .saturating_add(compressed_size)
                 .saturating_add(frames * 16)
                 .saturating_add(192);
+            estimated_index_bytes = estimated_index_bytes.saturating_add(192);
             files.push(PlannedFile {
                 content_id: file.content_id,
                 paths: builder.paths.clone(),
@@ -359,8 +413,12 @@ fn plan_pack(
                 compressed_size,
                 compression_algorithm: crate::model::CompressionAlgorithm::Zstd,
                 compression_savings_bytes: file.original_size.saturating_sub(compressed_size),
+                xl_part: file.xl_part.clone(),
             });
         }
+        binary_index_bytes = estimated_index_bytes;
+        sqlite_inventory_bytes = u64::from(options.metadata.sqlite_page_size);
+        binary_index_compressed = false;
     }
     let original_bytes = group.iter().map(|file| file.original_size).sum();
     let compressed_bytes = files.iter().map(|file| file.compressed_size).sum();
@@ -377,6 +435,9 @@ fn plan_pack(
         encrypted_record_bytes,
         total_pack_bytes,
         pack_overhead_bytes: total_pack_bytes.saturating_sub(compressed_bytes),
+        binary_index_bytes,
+        sqlite_inventory_bytes,
+        binary_index_compressed,
         largest_file_bytes,
         files,
     })

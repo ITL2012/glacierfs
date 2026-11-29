@@ -4,27 +4,35 @@ use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+static STATUS_SCHEMA: AtomicBool = AtomicBool::new(false);
+static STATUS_EVENTS: AtomicBool = AtomicBool::new(false);
+
 #[derive(Debug, Parser)]
 #[command(
-    name = "glacierpack",
+    name = "glacierfs",
     version,
     about = "Encrypted file-atomic S3 Glacier backup filesystem"
 )]
 pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
-    #[arg(long, global = true, env = "GLACIERPACK_CONFIG")]
+    #[arg(long, global = true)]
+    pub status_schema: bool,
+    #[arg(long, global = true)]
+    pub status_events: bool,
+    #[arg(long, global = true, env = "GLACIERFS_CONFIG")]
     pub config: Option<PathBuf>,
-    #[arg(long, global = true, env = "GLACIERPACK_RECOVERY_BUNDLE")]
+    #[arg(long, global = true, env = "GLACIERFS_RECOVERY_BUNDLE")]
     pub recovery_bundle: Option<PathBuf>,
     #[arg(
         long,
         global = true,
         env = "GLACIERPACK_PASSPHRASE_ENV",
-        default_value = "GLACIERPACK_RECOVERY_PASSPHRASE"
+        default_value = "GLACIERFS_RECOVERY_PASSPHRASE"
     )]
     pub passphrase_env: String,
     /// Explicitly test-only filesystem object store; never an S3 durability target.
@@ -37,6 +45,19 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Init(InitArgs),
+    Benchmark {
+        root: PathBuf,
+        #[arg(long, default_value = "all")]
+        profile: String,
+        #[arg(long)]
+        files: Option<usize>,
+        #[arg(long)]
+        file_size: Option<u64>,
+        #[arg(long, default_value_t = 4)]
+        restore_samples: usize,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     Profile {
         path: PathBuf,
         #[arg(long)]
@@ -54,8 +75,8 @@ pub enum Command {
         similarity: String,
         #[arg(long)]
         exact: bool,
-        #[arg(long)]
-        decider_manifest: Option<PathBuf>,
+        #[command(flatten)]
+        selection: SelectionArgs,
         #[arg(long)]
         dictionary: bool,
     },
@@ -63,12 +84,23 @@ pub enum Command {
         path: PathBuf,
         #[arg(long)]
         dataset: Option<String>,
-        #[arg(long)]
-        decider_manifest: Option<PathBuf>,
+        #[command(flatten)]
+        selection: SelectionArgs,
         #[arg(long)]
         dictionary: bool,
     },
     Snapshots {
+        #[arg(long)]
+        dataset: Option<String>,
+    },
+    DatasetProfile {
+        dataset: String,
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[arg(long)]
+        clear: bool,
+    },
+    RetentionPlan {
         #[arg(long)]
         dataset: Option<String>,
     },
@@ -89,6 +121,13 @@ pub enum Command {
     },
     PackInspect {
         pack_id: Uuid,
+    },
+    RepairPack {
+        pack_id: Uuid,
+        #[arg(long)]
+        execute: bool,
+        #[arg(long)]
+        force: bool,
     },
     Protection {
         pack_id: Uuid,
@@ -112,6 +151,18 @@ pub enum Command {
         tier: Option<String>,
     },
     Verify,
+    IntegrityAudit {
+        #[arg(long, default_value = "scheduled")]
+        mode: String,
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long)]
+        restore_budget_bytes: Option<u64>,
+        #[arg(long)]
+        download_budget_bytes: Option<u64>,
+        #[arg(long)]
+        request_budget: Option<u32>,
+    },
     CatalogRebuild {
         #[arg(long)]
         destination: Option<PathBuf>,
@@ -126,6 +177,24 @@ pub enum Command {
         dataset: Option<String>,
     },
     PackAudit,
+    RecoveryDrill {
+        root: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    ConfigExplain {
+        path: PathBuf,
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long, conflicts_with = "fetch_pricing")]
+        pricing: Option<PathBuf>,
+        #[arg(long)]
+        fetch_pricing: bool,
+        #[arg(long)]
+        exact: bool,
+        #[command(flatten)]
+        selection: SelectionArgs,
+    },
     CostReport {
         #[arg(long)]
         profile: PathBuf,
@@ -133,6 +202,8 @@ pub enum Command {
         pricing: Option<PathBuf>,
         #[arg(long)]
         fetch_pricing: bool,
+        #[arg(long)]
+        exact_plan: Option<PathBuf>,
     },
     OptimizePacking {
         #[arg(long)]
@@ -141,6 +212,8 @@ pub enum Command {
         pricing: Option<PathBuf>,
         #[arg(long)]
         fetch_pricing: bool,
+        #[arg(long)]
+        exact_plan: Option<PathBuf>,
     },
     CacheStats,
     Gc {
@@ -163,7 +236,7 @@ pub enum Command {
         execute: bool,
         #[arg(long)]
         allow_early_deletion: bool,
-        #[arg(long, env = "GLACIERPACK_GC_APPROVAL")]
+        #[arg(long, env = "GLACIERFS_GC_APPROVAL")]
         approval_token: Option<String>,
     },
     Mount {
@@ -182,6 +255,24 @@ pub enum Command {
         #[arg(long)]
         tier: Option<String>,
     },
+}
+
+#[derive(Debug, Args, Default)]
+pub struct SelectionArgs {
+    #[arg(long, conflicts_with = "decider_db")]
+    pub decider_manifest: Option<PathBuf>,
+    #[arg(long)]
+    pub decider_db: Option<PathBuf>,
+    #[arg(long, requires = "decider_db")]
+    pub decider_classifications: Option<PathBuf>,
+    #[arg(long)]
+    pub include_list: Vec<PathBuf>,
+    #[arg(long)]
+    pub exclude_list: Vec<PathBuf>,
+    #[arg(long)]
+    pub include: Vec<String>,
+    #[arg(long)]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -207,6 +298,8 @@ struct Context {
 }
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    STATUS_SCHEMA.store(cli.status_schema, Ordering::Relaxed);
+    STATUS_EVENTS.store(cli.status_events, Ordering::Relaxed);
     if matches!(cli.command, Command::Init(_)) {
         let Command::Init(args) = &cli.command else {
             unreachable!()
@@ -216,6 +309,47 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
     match &cli.command {
+        Command::Benchmark {
+            root,
+            profile,
+            files,
+            file_size,
+            restore_samples,
+            output,
+        } => {
+            let reports = if profile == "all" {
+                let mut reports = Vec::new();
+                for selected in crate::benchmark::BenchmarkProfile::ALL {
+                    reports.push(
+                        crate::benchmark::run_benchmark(&crate::benchmark::BenchmarkConfig {
+                            root: root.join(format!("{selected:?}")),
+                            profile: selected,
+                            file_count: *files,
+                            file_size: *file_size,
+                            restore_samples: *restore_samples,
+                        })
+                        .await?,
+                    );
+                }
+                reports
+            } else {
+                vec![
+                    crate::benchmark::run_benchmark(&crate::benchmark::BenchmarkConfig {
+                        root: root.clone(),
+                        profile: crate::benchmark::BenchmarkProfile::parse(profile)?,
+                        file_count: *files,
+                        file_size: *file_size,
+                        restore_samples: *restore_samples,
+                    })
+                    .await?,
+                ]
+            };
+            if let Some(output) = output {
+                keys::write_private_new(output, &serde_json::to_vec_pretty(&reports)?)?;
+            }
+            emit(cli.json, &reports)?;
+            return Ok(());
+        }
         Command::Profile { path, output } => {
             let profile = crate::profile::profile_path(path)?;
             if let Some(output) = output {
@@ -232,11 +366,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             max_size,
             similarity,
             exact,
-            decider_manifest,
+            selection,
             dictionary,
         } => {
             let config = config::Config::load(&config_path(&cli)).unwrap_or_else(|_| {
-                config::Config::new(&std::env::temp_dir().join("glacierpack"), Uuid::new_v4())
+                config::Config::new(&std::env::temp_dir().join("glacierfs"), Uuid::new_v4())
             });
             let mut options = crate::planner::PacketPlanOptions::from_config(&config);
             options.target_pack_size = target_size.unwrap_or(options.target_pack_size);
@@ -246,14 +380,72 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             if *exact {
                 options.accuracy = crate::planner::PlanAccuracy::ExactTemporaryBuild;
             }
-            let report = if let Some(manifest) = decider_manifest {
-                crate::planner::plan_packets_with_decider(&config, path, &options, manifest)?
-            } else {
-                crate::planner::plan_packets(&config, path, &options)?
-            };
+            let selection = load_selection_args(selection)?;
+            let report =
+                crate::planner::plan_packets_with_selection(&config, path, &options, &selection)?;
             if let Some(output) = output {
                 keys::write_private_new(output, &serde_json::to_vec_pretty(&report)?)?;
             }
+            emit(cli.json, &report)?;
+            return Ok(());
+        }
+        Command::ConfigExplain {
+            path,
+            dataset,
+            pricing,
+            fetch_pricing,
+            exact,
+            selection,
+        } => {
+            let context = open_context(&cli).await?;
+            let dataset_id = match dataset.as_deref() {
+                Some(dataset) => {
+                    let datasets = select_datasets(&context.catalog, Some(dataset))?;
+                    if datasets.len() != 1 {
+                        return Err(Error::Configuration(
+                            "config-explain requires exactly one matching dataset".into(),
+                        )
+                        .into());
+                    }
+                    Some(datasets[0].dataset_id)
+                }
+                None => None,
+            };
+            let profile = crate::profile::profile_path(path)?;
+            let mut pricing = if let Some(pricing_path) = pricing {
+                load_regional_pricing(&cli, pricing_path)?
+            } else {
+                cost::RegionalPricing::unknown(&context.config.network.pricing_region)
+            };
+            if *fetch_pricing {
+                #[cfg(feature = "aws")]
+                {
+                    pricing = cost::fetch_regional_pricing(&context.config).await?;
+                }
+                #[cfg(not(feature = "aws"))]
+                {
+                    return Err(Error::Unsupported(
+                        "--fetch-pricing requires the aws feature".into(),
+                    )
+                    .into());
+                }
+            }
+            let selection = load_selection_args(selection)?;
+            let accuracy = if *exact {
+                crate::planner::PlanAccuracy::ExactTemporaryBuild
+            } else {
+                crate::planner::PlanAccuracy::Estimated
+            };
+            let report = crate::explain::explain_config(
+                &context.catalog,
+                &context.config,
+                dataset_id,
+                path,
+                Some(&selection),
+                &profile,
+                accuracy,
+                &pricing,
+            )?;
             emit(cli.json, &report)?;
             return Ok(());
         }
@@ -261,30 +453,46 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             profile,
             pricing,
             fetch_pricing,
+            exact_plan,
         } => {
             let (profile, pricing) =
                 cost_inputs_with_fetch(&cli, profile, pricing.as_deref(), *fetch_pricing).await?;
             let options =
                 cost::CostOptions::conservative(crate::model::StorageClass::GlacierDeepArchive);
-            let config = config::Config::load(&config_path(&cli)).ok();
-            let target = config.as_ref().map_or(2 * 1024 * 1024 * 1024, |config| {
-                config.packing.target_pack_size
-            });
-            let report = cost::simulate_candidate(&profile, target, &pricing, &options)?;
-            emit(cli.json, &report)?;
+            if let Some(plan) = exact_plan {
+                let plan: crate::planner::PacketPlanReport =
+                    serde_json::from_slice(&std::fs::read(plan).map_err(|e| Error::io(plan, e))?)?;
+                let report = cost::simulate_exact_packet_plan(&profile, &plan, &pricing, &options)?;
+                emit(cli.json, &report)?;
+            } else {
+                let config = config::Config::load(&config_path(&cli)).ok();
+                let target = config.as_ref().map_or(20 * 1024 * 1024 * 1024, |config| {
+                    config.packing.target_pack_size
+                });
+                let report = cost::simulate_candidate(&profile, target, &pricing, &options)?;
+                emit(cli.json, &report)?;
+            }
             return Ok(());
         }
         Command::OptimizePacking {
             profile,
             pricing,
             fetch_pricing,
+            exact_plan,
         } => {
             let (profile, pricing) =
                 cost_inputs_with_fetch(&cli, profile, pricing.as_deref(), *fetch_pricing).await?;
             let options =
                 cost::CostOptions::conservative(crate::model::StorageClass::GlacierDeepArchive);
-            let report = cost::optimize_packing(&profile, &pricing, &options)?;
-            emit(cli.json, &report)?;
+            if let Some(plan) = exact_plan {
+                let plan: crate::planner::PacketPlanReport =
+                    serde_json::from_slice(&std::fs::read(plan).map_err(|e| Error::io(plan, e))?)?;
+                let report = cost::simulate_exact_packet_plan(&profile, &plan, &pricing, &options)?;
+                emit(cli.json, &report)?;
+            } else {
+                let report = cost::optimize_packing(&profile, &pricing, &options)?;
+                emit(cli.json, &report)?;
+            }
             return Ok(());
         }
         _ => {}
@@ -299,34 +507,23 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
         Command::Backup {
             path,
             dataset,
-            decider_manifest,
+            selection,
             dictionary,
         } => {
             let dataset_id = dataset_for_backup(&context, path, dataset.as_deref())?;
+            let selection = load_selection_args(selection)?;
             let mut config = context.config.clone();
             config.packing.dictionary_enabled |= *dictionary;
-            let report = if let Some(manifest) = decider_manifest {
-                backup::backup_path_with_decider(
-                    &context.catalog,
-                    &context.keys,
-                    context.storage.as_ref(),
-                    &config,
-                    dataset_id,
-                    path,
-                    manifest,
-                )
-                .await?
-            } else {
-                backup::backup_path(
-                    &context.catalog,
-                    &context.keys,
-                    context.storage.as_ref(),
-                    &config,
-                    dataset_id,
-                    path,
-                )
-                .await?
-            };
+            let report = backup::backup_path_with_selection(
+                &context.catalog,
+                &context.keys,
+                context.storage.as_ref(),
+                &config,
+                dataset_id,
+                path,
+                &selection,
+            )
+            .await?;
             emit(cli.json, &BackendReport::new(context.backend, report))?;
         }
         Command::Snapshots { dataset } => {
@@ -336,6 +533,93 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                 snapshots.extend(context.catalog.list_snapshots(dataset.dataset_id)?);
             }
             emit(cli.json, &snapshots)?;
+        }
+        Command::DatasetProfile {
+            dataset,
+            profile,
+            clear,
+        } => {
+            let datasets = select_datasets(&context.catalog, Some(dataset))?;
+            if datasets.len() != 1 {
+                return Err(Error::Configuration(
+                    "dataset-profile requires exactly one matching dataset".into(),
+                ));
+            }
+            let dataset_id = datasets[0].dataset_id;
+            if *clear {
+                context.catalog.delete_dataset_profile(dataset_id)?;
+                emit(
+                    cli.json,
+                    &serde_json::json!({"dataset_id": dataset_id, "cleared": true}),
+                )?;
+            } else if let Some(path) = profile {
+                let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+                let profile: config::DatasetProfile = if path
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+                {
+                    serde_json::from_str(&text)?
+                } else {
+                    toml::from_str(&text).map_err(|error| Error::Other(error.into()))?
+                };
+                let previous = context.catalog.dataset_profile(dataset_id)?;
+                context.catalog.set_dataset_profile(dataset_id, &profile)?;
+                let resolved = match context.config.for_dataset(&context.catalog, dataset_id) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        if let Some(previous) = previous {
+                            context
+                                .catalog
+                                .set_dataset_profile(dataset_id, &previous.profile)?;
+                        } else {
+                            context.catalog.delete_dataset_profile(dataset_id)?;
+                        }
+                        return Err(error);
+                    }
+                };
+                emit(
+                    cli.json,
+                    &serde_json::json!({"dataset_id": dataset_id, "profile": profile, "resolved": resolved}),
+                )?;
+            } else {
+                let profile = context.catalog.dataset_profile(dataset_id)?;
+                let resolved = context.config.for_dataset(&context.catalog, dataset_id)?;
+                emit(
+                    cli.json,
+                    &serde_json::json!({"dataset_id": dataset_id, "profile": profile, "resolved": resolved}),
+                )?;
+            }
+        }
+        Command::RetentionPlan { dataset } => {
+            let datasets = select_datasets(&context.catalog, dataset.as_deref())?;
+            let mut reports = Vec::new();
+            for dataset in datasets {
+                let resolved = context
+                    .config
+                    .for_dataset(&context.catalog, dataset.dataset_id)?;
+                let snapshots: Vec<_> = context
+                    .catalog
+                    .list_snapshots(dataset.dataset_id)?
+                    .into_iter()
+                    .filter(|snapshot| {
+                        snapshot.status == catalog::SnapshotStatus::Complete && snapshot.retained
+                    })
+                    .collect();
+                let maximum = resolved.retention.maximum_snapshots;
+                let candidates = maximum.map_or(0, |maximum| {
+                    snapshots.len().saturating_sub(maximum as usize)
+                });
+                reports.push(serde_json::json!({
+                    "dataset_id": dataset.dataset_id,
+                    "completed_snapshots": snapshots.len(),
+                    "minimum_snapshots": resolved.retention.minimum_snapshots,
+                    "maximum_snapshots": maximum,
+                    "candidates": snapshots.iter().take(candidates).map(|snapshot| snapshot.snapshot_id).collect::<Vec<_>>(),
+                    "deletion_is_automatic": false,
+                    "note": "Dry-run only; snapshot deletion requires a separate explicit operation"
+                }));
+            }
+            emit(cli.json, &reports)?;
         }
         Command::Find {
             pattern,
@@ -373,6 +657,32 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                     "capsule": capsule,
                 }),
             )?;
+        }
+        Command::RepairPack {
+            pack_id,
+            execute,
+            force,
+        } => {
+            if !execute {
+                return Err(Error::UnsafeOperation(
+                    "repair-pack requires --execute after pack-audit".into(),
+                ));
+            }
+            let pack = context.catalog.get_pack(*pack_id)?;
+            let dataset_id = pack
+                .dataset_id
+                .ok_or_else(|| Error::Configuration("repair requires a pack dataset".into()))?;
+            let dataset_config = context.config.for_dataset(&context.catalog, dataset_id)?;
+            let report = crate::repair::repair_pack_with_force(
+                &context.catalog,
+                &context.keys,
+                context.storage.as_ref(),
+                &dataset_config,
+                *pack_id,
+                *force,
+            )
+            .await?;
+            emit(cli.json, &report)?;
         }
         Command::Protection { pack_id } => {
             let pack = context.catalog.get_pack(*pack_id)?;
@@ -413,13 +723,17 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                 selection,
             )
             .await?;
-            let mut restore_config = context.config.restore.clone();
+            let snapshot = context.catalog.get_snapshot(*snapshot_id)?;
+            let dataset_config = context
+                .config
+                .for_dataset(&context.catalog, snapshot.dataset_id)?;
+            let mut restore_config = dataset_config.restore.clone();
             if let Some(tier) = tier {
                 restore_config.tier = tier.clone();
             }
             let options = restore::RestoreOptions::from_config(
                 &restore_config,
-                context.config.encryption.scratch_directory.clone(),
+                dataset_config.encryption.scratch_directory.clone(),
             )?;
             let report = restore::execute_restore(
                 &context.catalog,
@@ -444,6 +758,84 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                     "packs": pack_report,
                 }),
             )?;
+        }
+        Command::IntegrityAudit {
+            mode,
+            dataset,
+            restore_budget_bytes,
+            download_budget_bytes,
+            request_budget,
+        } => {
+            let dataset_id = match dataset.as_deref() {
+                Some(dataset) => {
+                    let datasets = select_datasets(&context.catalog, Some(dataset))?;
+                    if datasets.len() != 1 {
+                        return Err(Error::Configuration(
+                            "integrity-audit requires exactly one matching dataset".into(),
+                        ));
+                    }
+                    Some(datasets[0].dataset_id)
+                }
+                None => None,
+            };
+            let mut config = if let Some(dataset_id) = dataset_id {
+                context.config.for_dataset(&context.catalog, dataset_id)?
+            } else {
+                context.config.clone()
+            };
+            if let Some(budget) = restore_budget_bytes {
+                config.integrity.restore_budget_bytes = *budget;
+            }
+            if let Some(budget) = download_budget_bytes {
+                config.integrity.download_budget_bytes = *budget;
+            }
+            if let Some(budget) = request_budget {
+                config.integrity.request_budget = *budget;
+            }
+            if mode == "scheduled" {
+                let reports = if let Some(dataset_id) = dataset_id {
+                    crate::integrity::run_scheduled_integrity_for_dataset(
+                        &context.catalog,
+                        context.storage.as_ref(),
+                        &context.keys,
+                        &config,
+                        dataset_id,
+                    )
+                    .await?
+                } else {
+                    crate::integrity::run_scheduled_integrity(
+                        &context.catalog,
+                        context.storage.as_ref(),
+                        &context.keys,
+                        &config,
+                    )
+                    .await?
+                };
+                emit(cli.json, &reports)?;
+            } else {
+                let audit_mode = crate::integrity::IntegrityAuditMode::parse(mode)?;
+                let report = if let Some(dataset_id) = dataset_id {
+                    crate::integrity::run_integrity_audit_for_dataset(
+                        &context.catalog,
+                        context.storage.as_ref(),
+                        &context.keys,
+                        &config,
+                        audit_mode,
+                        dataset_id,
+                    )
+                    .await?
+                } else {
+                    crate::integrity::run_integrity_audit(
+                        &context.catalog,
+                        context.storage.as_ref(),
+                        &context.keys,
+                        &config,
+                        audit_mode,
+                    )
+                    .await?
+                };
+                emit(cli.json, &report)?;
+            }
         }
         Command::CatalogRebuild {
             destination,
@@ -483,6 +875,19 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                     .await?;
             emit(cli.json, &report)?;
         }
+        Command::RecoveryDrill { root, output } => {
+            let report = crate::drill::run_recovery_drills(
+                &context.config,
+                &context.keys,
+                &local_catalog_key(&context.keys),
+                root,
+            )
+            .await?;
+            if let Some(output) = output {
+                keys::write_private_new(output, &serde_json::to_vec_pretty(&report)?)?;
+            }
+            emit(cli.json, &report)?;
+        }
         Command::CacheStats => {
             let cache = cache::Cache::new(context.config.cache.clone(), Arc::new(context.keys))?;
             emit(cli.json, &cache.stats()?)?;
@@ -505,9 +910,14 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                 .as_deref()
                 .map(|path| load_regional_pricing(cli, path))
                 .transpose()?;
-            let policy = crate::compaction::CompactionPolicy {
+            let mut policy = crate::compaction::CompactionPolicy {
                 allow_early_deletion: *allow_early_deletion,
                 deleted_pack_grace_days: context.config.retention.deleted_pack_grace_days,
+                minimum_obsolete_fraction: context
+                    .config
+                    .retention
+                    .compaction_minimum_obsolete_fraction,
+                minimum_obsolete_bytes: context.config.retention.compaction_minimum_obsolete_bytes,
                 ..crate::compaction::CompactionPolicy::default()
             };
             if !execute {
@@ -523,21 +933,34 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                 let pack_id = (*pack_id).ok_or_else(|| {
                     Error::Configuration("compact --execute requires --pack-id".into())
                 })?;
+                let pack = context.catalog.get_pack(pack_id)?;
+                let dataset_id = pack.dataset_id.ok_or_else(|| {
+                    Error::Configuration("compaction requires a pack dataset".into())
+                })?;
+                let dataset_config = context.config.for_dataset(&context.catalog, dataset_id)?;
+                policy.minimum_obsolete_fraction = dataset_config
+                    .retention
+                    .compaction_minimum_obsolete_fraction;
+                policy.minimum_obsolete_bytes =
+                    dataset_config.retention.compaction_minimum_obsolete_bytes;
+                policy.deleted_pack_grace_days = dataset_config.retention.deleted_pack_grace_days;
                 let job = crate::compaction::prepare_compaction(
                     &context.catalog,
                     context.storage.as_ref(),
-                    &context.config,
+                    &dataset_config,
                     pricing.as_ref(),
                     &policy,
                     pack_id,
                 )
                 .await?;
-                let report = crate::compaction::execute_compaction(
+                let report = crate::compaction::execute_compaction_with_review(
                     &context.catalog,
                     &context.keys,
                     context.storage.as_ref(),
-                    &context.config,
+                    &dataset_config,
                     job.job_id,
+                    pricing.as_ref(),
+                    &policy,
                 )
                 .await?;
                 emit(cli.json, &report)?;
@@ -559,9 +982,16 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                     }),
                 )?;
             } else {
-                let token = approval_token.as_deref().ok_or_else(|| {
+                let legacy_approval;
+                let approval_token = if approval_token.is_some() {
+                    approval_token.as_deref()
+                } else {
+                    legacy_approval = std::env::var("GLACIERPACK_GC_APPROVAL").ok();
+                    legacy_approval.as_deref()
+                };
+                let token = approval_token.ok_or_else(|| {
                     Error::UnsafeOperation(
-                        "compact-delete --execute requires GLACIERPACK_GC_APPROVAL".into(),
+                        "compact-delete --execute requires GLACIERFS_GC_APPROVAL".into(),
                     )
                 })?;
                 let policy = crate::compaction::CompactionPolicy {
@@ -593,15 +1023,19 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                 path.as_deref(),
             )
             .await?;
-            let mut restore_config = context.config.restore.clone();
+            let snapshot = context.catalog.get_snapshot(*snapshot_id)?;
+            let dataset_config = context
+                .config
+                .for_dataset(&context.catalog, snapshot.dataset_id)?;
+            let mut restore_config = dataset_config.restore.clone();
             if let Some(tier) = tier {
                 restore_config.tier = tier.clone();
             }
             let mut options = restore::RestoreOptions::from_config(
                 &restore_config,
-                context.config.encryption.scratch_directory.clone(),
+                dataset_config.encryption.scratch_directory.clone(),
             )?;
-            options.cold_read_policy = context.config.cache.cold_read_policy;
+            options.cold_read_policy = dataset_config.cache.cold_read_policy;
             let count = restore::prefetch_restores(
                 &context.catalog,
                 context.storage.as_ref(),
@@ -622,7 +1056,10 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
             #[cfg(all(feature = "fuse", target_os = "linux"))]
             {
                 let snapshot_id = select_snapshot(&context.catalog, *snapshot, Some(dataset))?;
-                let config = context.config.clone();
+                let snapshot = context.catalog.get_snapshot(snapshot_id)?;
+                let config = context
+                    .config
+                    .for_dataset(&context.catalog, snapshot.dataset_id)?;
                 crate::fuse::mount_snapshot(
                     context.catalog,
                     Arc::new(context.keys),
@@ -657,6 +1094,8 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
             }
         }
         Command::Init(_)
+        | Command::Benchmark { .. }
+        | Command::ConfigExplain { .. }
         | Command::Profile { .. }
         | Command::PacketPlan { .. }
         | Command::CostReport { .. }
@@ -682,7 +1121,18 @@ impl<T: Serialize> BackendReport<T> {
 }
 
 fn emit<T: Serialize>(json: bool, value: &T) -> Result<()> {
-    if json {
+    if STATUS_SCHEMA.load(Ordering::Relaxed) {
+        let envelope = serde_json::json!({
+            "schema_version": 1,
+            "generated_at_unix": storage::now_unix(),
+            "data": value,
+        });
+        if json {
+            println!("{}", serde_json::to_string(&envelope)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&envelope)?);
+        }
+    } else if json {
         println!("{}", serde_json::to_string(value)?);
     } else {
         println!("{}", serde_json::to_string_pretty(value)?);
@@ -690,22 +1140,106 @@ fn emit<T: Serialize>(json: bool, value: &T) -> Result<()> {
     Ok(())
 }
 
+pub fn status_event(stage: &str, durability: crate::model::Durability) {
+    if !STATUS_EVENTS.load(Ordering::Relaxed) {
+        return;
+    }
+    let event = serde_json::json!({
+        "schema_version": 1,
+        "generated_at_unix": storage::now_unix(),
+        "stage": stage,
+        "durability": durability,
+    });
+    crate::telemetry::record_durability(durability);
+    eprintln!("{event}");
+}
+
+fn load_selection_args(args: &SelectionArgs) -> Result<crate::selection::Selection> {
+    let mut selection = if let Some(manifest) = &args.decider_manifest {
+        let decider = crate::decider::load_selection(manifest, None)?;
+        crate::selection::Selection::from_decider(&decider)
+    } else if let Some(database) = &args.decider_db {
+        let decider =
+            crate::decider::load_db_selection(database, args.decider_classifications.as_deref())?;
+        crate::selection::Selection::from_decider(&decider)
+    } else {
+        crate::selection::Selection::default()
+    };
+    for path in &args.include_list {
+        selection.apply(crate::selection::RuleSet::from_path(
+            path,
+            crate::selection::RuleAction::Include,
+        )?)?;
+    }
+    for path in &args.exclude_list {
+        selection.apply(crate::selection::RuleSet::from_path(
+            path,
+            crate::selection::RuleAction::Exclude,
+        )?)?;
+    }
+    for pattern in &args.include {
+        selection.apply(crate::selection::RuleSet {
+            rules: vec![crate::selection::inline_rule(
+                crate::selection::RuleAction::Include,
+                pattern,
+            )?],
+            ..crate::selection::RuleSet::default()
+        })?;
+    }
+    for pattern in &args.exclude {
+        selection.apply(crate::selection::RuleSet {
+            rules: vec![crate::selection::inline_rule(
+                crate::selection::RuleAction::Exclude,
+                pattern,
+            )?],
+            ..crate::selection::RuleSet::default()
+        })?;
+    }
+    Ok(selection)
+}
+
 fn home_directory() -> PathBuf {
-    std::env::var_os("HOME")
+    let base = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".glacierpack")
+        .unwrap_or_else(|| PathBuf::from("."));
+    let current = base.join(".glacierfs");
+    let legacy = base.join(".glacierpack");
+    if current.exists() || !legacy.exists() {
+        current
+    } else {
+        legacy
+    }
 }
 
 fn config_path(cli: &Cli) -> PathBuf {
     cli.config
         .clone()
+        .or_else(|| std::env::var_os("GLACIERPACK_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| home_directory().join("config.toml"))
 }
 
 fn local_catalog_key(keys: &keys::Keyring) -> [u8; 32] {
     let key = keys.derive("glacierpack/v1/local-catalog", keys.vault_id());
     *key
+}
+
+fn recovery_passphrase(cli: &Cli) -> Result<Zeroizing<String>> {
+    let requested = if cli.passphrase_env == "GLACIERFS_RECOVERY_PASSPHRASE" {
+        std::env::var("GLACIERPACK_PASSPHRASE_ENV").unwrap_or_else(|_| cli.passphrase_env.clone())
+    } else {
+        cli.passphrase_env.clone()
+    };
+    if let Ok(value) = std::env::var(&requested) {
+        return Ok(Zeroizing::new(value));
+    }
+    if requested == "GLACIERFS_RECOVERY_PASSPHRASE"
+        && let Ok(value) = std::env::var("GLACIERPACK_RECOVERY_PASSPHRASE")
+    {
+        return Ok(Zeroizing::new(value));
+    }
+    Err(Error::Configuration(format!(
+        "recovery passphrase environment variable {requested} is not set; secrets are not accepted as CLI arguments"
+    )))
 }
 
 fn initialize(cli: &Cli, args: &InitArgs) -> Result<serde_json::Value> {
@@ -721,12 +1255,7 @@ fn initialize(cli: &Cli, args: &InitArgs) -> Result<serde_json::Value> {
             )));
         }
     }
-    let passphrase = Zeroizing::new(std::env::var(&cli.passphrase_env).map_err(|_| {
-        Error::Configuration(format!(
-            "set {} to the recovery passphrase; secrets are not accepted as CLI arguments",
-            cli.passphrase_env
-        ))
-    })?);
+    let passphrase = recovery_passphrase(cli)?;
     if passphrase.len() < 12 {
         return Err(Error::Configuration(
             "recovery passphrase must contain at least 12 bytes".into(),
@@ -759,16 +1288,13 @@ fn initialize(cli: &Cli, args: &InitArgs) -> Result<serde_json::Value> {
 
 async fn open_context(cli: &Cli) -> Result<Context> {
     let config = config::Config::load(&config_path(cli))?;
+    crate::telemetry::init(&config)?;
     let bundle = cli
         .recovery_bundle
         .clone()
+        .or_else(|| std::env::var_os("GLACIERPACK_RECOVERY_BUNDLE").map(PathBuf::from))
         .unwrap_or_else(|| config.encryption.recovery_bundle.clone());
-    let passphrase = Zeroizing::new(std::env::var(&cli.passphrase_env).map_err(|_| {
-        Error::Configuration(format!(
-            "recovery passphrase environment variable {} is not set",
-            cli.passphrase_env
-        ))
-    })?);
+    let passphrase = recovery_passphrase(cli)?;
     let keys = keys::Keyring::load_bundle(&bundle, &passphrase)?;
     if keys.vault_id() != config.vault.id {
         return Err(Error::Configuration(
@@ -792,10 +1318,20 @@ async fn open_context(cli: &Cli) -> Result<Context> {
         } else {
             #[cfg(feature = "aws")]
             {
-                (
-                    Arc::new(storage::S3Storage::from_config(&config).await?),
-                    storage::BackendKind::S3,
-                )
+                let s3 = storage::S3Storage::from_config(&config).await?;
+                let storage: Arc<dyn storage::ObjectStorage> = if let Some(controller) =
+                    crate::io_control::IoController::from_performance(
+                        &config.performance,
+                        config.network.rate_limit_bytes_per_second,
+                    )? {
+                    Arc::new(crate::measurement::MeasuredStorage::with_io_controller(
+                        s3, controller,
+                    ))
+                } else {
+                    Arc::new(crate::measurement::MeasuredStorage::new(s3))
+                };
+                let backend = storage.kind();
+                (storage, backend)
             }
             #[cfg(not(feature = "aws"))]
             {
@@ -1089,7 +1625,7 @@ async fn rebuild_command(
         )
         .await;
     }
-    match recovery::load_latest_catalog(
+    match recovery::load_latest_catalog_metadata(
         context.storage.as_ref(),
         &context.keys,
         &context.config.buckets.catalog,
@@ -1097,7 +1633,18 @@ async fn rebuild_command(
     )
     .await
     {
-        Ok((remote, pointer)) => recovery::import_remote_catalog(catalog, &remote, &pointer),
+        Ok((remote, pointer)) => {
+            recovery::import_remote_catalog_streaming(
+                catalog,
+                context.storage.as_ref(),
+                &context.keys,
+                &context.config.buckets.catalog,
+                &context.config.buckets.catalog_prefix,
+                &remote,
+                &pointer,
+            )
+            .await
+        }
         Err(error) if storage::is_not_found(&error) => {
             recovery::rebuild_from_capsules(
                 catalog,

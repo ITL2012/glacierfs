@@ -125,6 +125,26 @@ pub struct LogicalEntry {
     pub original_size: Option<u64>,
 }
 
+/// A single content-addressed directory node used for streaming recovery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryDirectory {
+    pub directory_id: DirectoryId,
+    pub entries: Vec<RecoveryDirectoryEntry>,
+}
+
+/// An immediate namespace entry in a streaming recovery directory node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryDirectoryEntry {
+    pub name: String,
+    pub kind: EntryKind,
+    /// Child directory id for directories, or deterministic file id otherwise.
+    pub reference: [u8; 32],
+    pub metadata: FileMetadata,
+    pub content_id: Option<Uuid>,
+    pub plaintext_sha256: Option<[u8; 32]>,
+    pub original_size: Option<u64>,
+}
+
 impl LogicalEntry {
     /// A regular file entry; the content UUID is derived by the catalog.
     #[must_use]
@@ -180,6 +200,24 @@ pub struct ContentRecord {
     pub durability: Durability,
     pub location: Option<RecordLocation>,
     pub created_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XlContentPart {
+    pub pack_id: Uuid,
+    pub record_id: Uuid,
+    pub record_offset: u64,
+    pub record_length: u64,
+    pub part_index: u32,
+    pub part_count: u32,
+    pub part_offset: u64,
+    pub part_length: u64,
+    pub part_sha256: [u8; 32],
+    pub compressed_size: u64,
+    pub compression_algorithm: CompressionAlgorithm,
+    pub encryption_algorithm: EncryptionAlgorithm,
+    pub key_reference: String,
+    pub required_packs: Vec<crate::pack::XlPackReference>,
 }
 
 /// Lifecycle state of a physical pack in the catalog.
@@ -397,6 +435,12 @@ pub struct DatasetRecord {
     pub source_root: Option<String>,
     pub description: Option<String>,
     pub created_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetProfileRecord {
+    pub dataset_id: Uuid,
+    pub profile: crate::config::DatasetProfile,
 }
 
 /// The result of a catalog-wide integrity check.
@@ -1051,6 +1095,64 @@ impl Catalog {
         })
     }
 
+    pub fn set_dataset_profile(
+        &self,
+        dataset_id: Uuid,
+        profile: &crate::config::DatasetProfile,
+    ) -> Result<()> {
+        let _ = self.get_dataset(dataset_id)?;
+        self.conn.execute(
+            "INSERT INTO dataset_profiles (dataset_id, profile_json) VALUES (?1, ?2) \
+             ON CONFLICT(dataset_id) DO UPDATE SET profile_json = excluded.profile_json",
+            params![dataset_id.to_string(), serde_json::to_string(profile)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn dataset_profile(&self, dataset_id: Uuid) -> Result<Option<DatasetProfileRecord>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT profile_json FROM dataset_profiles WHERE dataset_id = ?1",
+                params![dataset_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.map(|json| {
+            Ok(DatasetProfileRecord {
+                dataset_id,
+                profile: serde_json::from_str(&json)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn delete_dataset_profile(&self, dataset_id: Uuid) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM dataset_profiles WHERE dataset_id = ?1",
+            params![dataset_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_dataset_profiles(&self) -> Result<Vec<DatasetProfileRecord>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT dataset_id, profile_json FROM dataset_profiles ORDER BY dataset_id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (dataset, json) = row?;
+            records.push(DatasetProfileRecord {
+                dataset_id: uuid_of(&dataset)?,
+                profile: serde_json::from_str(&json)?,
+            });
+        }
+        Ok(records)
+    }
+
     /// Return true when no logical or physical user data has been imported.
     pub fn is_empty(&self) -> Result<bool> {
         let datasets: i64 = self
@@ -1198,29 +1300,54 @@ impl Catalog {
     }
 
     fn content_is_archived(&self, content_id: Uuid) -> Result<bool> {
-        let row: Option<(String, String)> = self
+        let durability: Option<String> = self
             .conn
             .query_row(
-                "SELECT fc.durability, p.state \
-                 FROM file_contents fc \
-                 JOIN content_locations cl ON cl.content_id = fc.content_id AND cl.location_kind = 'archive' \
-                 JOIN packs p ON p.pack_id = cl.pack_id \
-                 WHERE fc.content_id = ?1",
+                "SELECT durability FROM file_contents WHERE content_id = ?1",
                 params![content_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?;
-        Ok(matches!(
-            row,
-            Some((ref durability, ref state))
-                if durability == "archived-and-verified" && state == "verified"
-        ))
+        if durability.as_deref() != Some("archived-and-verified") {
+            return Ok(false);
+        }
+        let ordinary: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT p.state FROM content_locations cl JOIN packs p ON p.pack_id = cl.pack_id \
+                 WHERE cl.content_id = ?1 AND cl.location_kind = 'archive'",
+                params![content_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if ordinary.as_deref() == Some("verified") {
+            return Ok(true);
+        }
+        let part_count: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT part_count FROM xl_parts WHERE content_id = ?1 LIMIT 1",
+                params![content_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(part_count) = part_count else {
+            return Ok(false);
+        };
+        let verified_count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT xp.pack_id) FROM xl_parts xp JOIN packs p ON p.pack_id = xp.pack_id \
+             WHERE xp.content_id = ?1 AND p.state = 'verified'",
+            params![content_id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(verified_count == part_count)
     }
 
     /// All contents physically present in a pack.
     pub fn list_pack_contents(&self, pack_id: Uuid) -> Result<Vec<ContentRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT content_id FROM content_locations WHERE pack_id = ?1 AND location_kind = 'archive' ORDER BY record_offset",
+            "SELECT content_id FROM content_locations WHERE pack_id = ?1 AND location_kind = 'archive' \
+             UNION SELECT content_id FROM xl_parts WHERE pack_id = ?1 ORDER BY content_id",
         )?;
         let rows =
             statement.query_map(params![pack_id.to_string()], |row| row.get::<_, String>(0))?;
@@ -1233,6 +1360,26 @@ impl Catalog {
 
     /// Reconstruct the pack records physically stored in a pack.
     pub fn list_pack_records(&self, pack_id: Uuid) -> Result<Vec<PackRecord>> {
+        if let Some(manifest) = self.xl_manifest(pack_id)? {
+            let part = self
+                .xl_parts_for_content(manifest.series_id)?
+                .into_iter()
+                .find(|part| part.pack_id == pack_id)
+                .ok_or_else(|| Error::Integrity("XL current part row is missing".into()))?;
+            return Ok(vec![PackRecord {
+                record_id: part.record_id,
+                content_id: manifest.series_id,
+                plaintext_sha256: part.part_sha256,
+                original_size: part.part_length,
+                compressed_size: part.compressed_size,
+                record_offset: part.record_offset,
+                record_length: part.record_length,
+                compression_algorithm: part.compression_algorithm,
+                encryption_algorithm: part.encryption_algorithm,
+                key_reference: part.key_reference,
+                dictionary_record_id: None,
+            }]);
+        }
         let mut statement = self.conn.prepare(
             "SELECT cl.content_id, cl.record_id, cl.record_offset, cl.record_length, \
                     cl.compressed_size, cl.compression_algorithm, cl.encryption_algorithm, \
@@ -1327,8 +1474,25 @@ impl Catalog {
                 ],
             )?;
             let verified = insert.state == PackState::Verified;
+            if let Some(manifest) = &index.xl_manifest
+                && (index.records.len() != 1 || manifest.current()?.pack_id != index.pack_id)
+            {
+                return Err(Error::Integrity(
+                    "XL index and current pack identity disagree".into(),
+                ));
+            }
             for record in &index.records {
-                self.record_location(index.pack_id, record, verified)?;
+                if let Some(manifest) = &index.xl_manifest {
+                    self.xl_record_location(index.pack_id, record, manifest, verified)?;
+                } else {
+                    if self.xl_part_count(record.content_id)? > 0 {
+                        return Err(Error::UnsafeOperation(format!(
+                            "content {} already has XL archive parts",
+                            record.content_id
+                        )));
+                    }
+                    self.record_location(index.pack_id, record, verified)?;
+                }
             }
             if let Some(capsule) = &insert.capsule {
                 self.conn.execute(
@@ -1413,6 +1577,293 @@ impl Catalog {
         Ok(())
     }
 
+    fn xl_part_count(&self, content_id: Uuid) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM xl_parts WHERE content_id = ?1",
+            params![content_id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn xl_record_location(
+        &self,
+        pack_id: Uuid,
+        record: &PackRecord,
+        manifest: &crate::pack::XlPackManifest,
+        verified: bool,
+    ) -> Result<()> {
+        manifest.validate_record(record)?;
+        if manifest.current()?.pack_id != pack_id {
+            return Err(Error::Integrity("XL record is in the wrong pack".into()));
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO file_contents (content_id, vault_id, plaintext_sha256, original_size, durability, created_unix) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                record.content_id.to_string(),
+                self.vault_id.to_string(),
+                manifest.whole_file_sha256.as_slice(),
+                u64_to_i64(manifest.whole_file_size)?,
+                durability_name(Durability::LocalOnly),
+                now_unix(),
+            ],
+        )?;
+        let identity: Option<(Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT plaintext_sha256, original_size FROM file_contents WHERE content_id = ?1",
+                params![record.content_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if identity.as_ref().is_some_and(|(digest, size)| {
+            digest.as_slice() != manifest.whole_file_sha256
+                || i64_to_u64(*size).ok() != Some(manifest.whole_file_size)
+        }) {
+            return Err(Error::Integrity("XL whole-file identity mismatch".into()));
+        }
+        let ordinary: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT pack_id FROM content_locations WHERE content_id = ?1 AND location_kind = 'archive'",
+                params![record.content_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if ordinary.is_some() {
+            return Err(Error::UnsafeOperation(format!(
+                "content {} already has an ordinary archive record",
+                record.content_id
+            )));
+        }
+        let existing: Option<(String, String, i64, Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT pack_id, record_id, part_length, part_sha256, part_count FROM xl_parts \
+                 WHERE content_id = ?1 AND part_index = ?2",
+                params![record.content_id.to_string(), manifest.part.part_index],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((existing_pack, existing_record, length, digest, count)) = existing {
+            if existing_pack != pack_id.to_string()
+                || existing_record != record.record_id.to_string()
+                || i64_to_u64(length)? != manifest.current()?.part_length
+                || digest.as_slice() != manifest.part_plaintext_sha256
+                || u32::try_from(count).ok() != Some(manifest.part.part_count)
+            {
+                return Err(Error::UnsafeOperation(format!(
+                    "content {} already has a different XL part layout",
+                    record.content_id
+                )));
+            }
+        } else {
+            self.conn.execute(
+                "INSERT INTO xl_parts (content_id, part_index, part_count, pack_id, record_id, record_offset, \
+                 record_length, part_offset, part_length, part_sha256, whole_sha256, whole_size, compressed_size, \
+                 compression_algorithm, encryption_algorithm, key_reference, required_json, created_unix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    record.content_id.to_string(),
+                    manifest.part.part_index,
+                    manifest.part.part_count,
+                    pack_id.to_string(),
+                    record.record_id.to_string(),
+                    u64_to_i64(record.record_offset)?,
+                    u64_to_i64(record.record_length)?,
+                    u64_to_i64(manifest.part_offset)?,
+                    u64_to_i64(manifest.current()?.part_length)?,
+                    manifest.part_plaintext_sha256.as_slice(),
+                    manifest.whole_file_sha256.as_slice(),
+                    u64_to_i64(manifest.whole_file_size)?,
+                    u64_to_i64(record.compressed_size)?,
+                    compression_name(record.compression_algorithm),
+                    encryption_name(record.encryption_algorithm),
+                    record.key_reference,
+                    serde_json::to_string(&manifest.required_packs)?,
+                    now_unix(),
+                ],
+            )?;
+        }
+        if verified {
+            self.refresh_xl_durability(record.content_id)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_xl_durability(&self, content_id: Uuid) -> Result<()> {
+        let part_count: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT part_count FROM xl_parts WHERE content_id = ?1 LIMIT 1",
+                params![content_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(part_count) = part_count else {
+            return Ok(());
+        };
+        let verified_count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT xp.pack_id) FROM xl_parts xp JOIN packs p ON p.pack_id = xp.pack_id \
+             WHERE xp.content_id = ?1 AND p.state = 'verified'",
+            params![content_id.to_string()],
+            |row| row.get(0),
+        )?;
+        let durability = if verified_count == part_count {
+            Durability::ArchivedAndVerified
+        } else {
+            Durability::BackupPending
+        };
+        self.conn.execute(
+            "UPDATE file_contents SET durability = ?2 WHERE content_id = ?1",
+            params![content_id.to_string(), durability_name(durability)],
+        )?;
+        Ok(())
+    }
+
+    pub fn xl_required_pack_ids(&self, content_id: Uuid) -> Result<Vec<Uuid>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT required_json FROM xl_parts WHERE content_id = ?1 LIMIT 1",
+                params![content_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.map(|json| {
+            let references: Vec<crate::pack::XlPackReference> = serde_json::from_str(&json)?;
+            Ok(references
+                .into_iter()
+                .map(|reference| reference.pack_id)
+                .collect())
+        })
+        .transpose()
+        .map(|value| value.unwrap_or_default())
+    }
+
+    pub fn xl_parts_for_content(&self, content_id: Uuid) -> Result<Vec<XlContentPart>> {
+        let mut statement = self.conn.prepare(
+            "SELECT pack_id, record_id, record_offset, record_length, part_index, part_count, \
+             part_offset, part_length, part_sha256, compressed_size, compression_algorithm, \
+             encryption_algorithm, key_reference, required_json FROM xl_parts WHERE content_id = ?1 ORDER BY part_index",
+        )?;
+        let rows = statement.query_map(params![content_id.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Vec<u8>>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,
+            ))
+        })?;
+        let mut parts = Vec::new();
+        for row in rows {
+            let (
+                pack,
+                record,
+                record_offset,
+                record_length,
+                part_index,
+                part_count,
+                part_offset,
+                part_length,
+                part_sha256,
+                compressed_size,
+                compression,
+                encryption,
+                key_reference,
+                required_json,
+            ) = row?;
+            parts.push(XlContentPart {
+                pack_id: uuid_of(&pack)?,
+                record_id: uuid_of(&record)?,
+                record_offset: i64_to_u64(record_offset)?,
+                record_length: i64_to_u64(record_length)?,
+                part_index: u32::try_from(part_index)
+                    .map_err(|_| Error::Integrity("negative XL part index".into()))?,
+                part_count: u32::try_from(part_count)
+                    .map_err(|_| Error::Integrity("negative XL part count".into()))?,
+                part_offset: i64_to_u64(part_offset)?,
+                part_length: i64_to_u64(part_length)?,
+                part_sha256: digest_from(part_sha256)?,
+                compressed_size: i64_to_u64(compressed_size)?,
+                compression_algorithm: compression_from(&compression)?,
+                encryption_algorithm: encryption_from(&encryption)?,
+                key_reference,
+                required_packs: serde_json::from_str(&required_json)?,
+            });
+        }
+        Ok(parts)
+    }
+
+    pub fn xl_manifest(&self, pack_id: Uuid) -> Result<Option<crate::pack::XlPackManifest>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT content_id, part_index, part_count, part_offset, part_sha256, whole_sha256, whole_size, required_json \
+                 FROM xl_parts WHERE pack_id = ?1",
+                params![pack_id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                        row.get::<_, Vec<u8>>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(
+            |(
+                content,
+                part_index,
+                part_count,
+                part_offset,
+                part_sha,
+                whole_sha,
+                whole_size,
+                required_json,
+            )| {
+                Ok(crate::pack::XlPackManifest {
+                    series_id: uuid_of(&content)?,
+                    whole_file_sha256: digest_from(whole_sha)?,
+                    whole_file_size: i64_to_u64(whole_size)?,
+                    part: crate::pack::XlPart {
+                        part_index: u32::try_from(part_index)
+                            .map_err(|_| Error::Integrity("invalid XL part index".into()))?,
+                        part_count: u32::try_from(part_count)
+                            .map_err(|_| Error::Integrity("invalid XL part count".into()))?,
+                    },
+                    part_offset: i64_to_u64(part_offset)?,
+                    part_plaintext_sha256: digest_from(part_sha)?,
+                    required_packs: serde_json::from_str(&required_json)?,
+                })
+            },
+        )
+        .transpose()
+    }
+
     /// Promote a pending pack to verified, marking its contents archived.
     pub fn mark_pack_verified(&self, pack_id: Uuid) -> Result<()> {
         self.in_transaction(|| {
@@ -1438,6 +1889,18 @@ impl Catalog {
                  (SELECT content_id FROM content_locations WHERE pack_id = ?1 AND location_kind = 'archive')",
                 params![pack_id.to_string()],
             )?;
+            let xl_contents = {
+                let mut statement = self
+                    .conn
+                    .prepare("SELECT content_id FROM xl_parts WHERE pack_id = ?1")?;
+                let rows = statement.query_map(params![pack_id.to_string()], |row| {
+                    row.get::<_, String>(0)
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for content in xl_contents {
+                self.refresh_xl_durability(uuid_of(&content)?)?;
+            }
             self.log_transaction("verify", "pack", &pack_id.to_string(), None)
         })
     }
@@ -1559,6 +2022,8 @@ impl Catalog {
         self.in_transaction(|| {
             let mut stats = TreeStats::default();
             let root_id = self.persist_directory(&root, &mut stats)?;
+            let namespace = self.list_namespace(root_id, MAX_PATH_DEPTH)?;
+            self.rebuild_search_index(root_id, &namespace)?;
             let manifest_checksum = manifest_checksum_for(
                 spec.dataset_id,
                 parent,
@@ -1605,6 +2070,265 @@ impl Catalog {
                 file_count: stats.file_count,
                 total_plaintext_bytes: stats.total_plaintext_bytes,
             })
+        })
+    }
+
+    /// Import a snapshot after its complete directory closure has been imported.
+    ///
+    /// The recursive namespace walk is performed in SQL and every authenticated
+    /// manifest field is reproduced before the original snapshot record is
+    /// inserted. The return value is the distinct set of contents that are not
+    /// archived through verified packs.
+    pub fn import_recovered_snapshot(&self, snapshot: &SnapshotRecord) -> Result<Vec<Uuid>> {
+        if snapshot.vault_id != self.vault_id {
+            return Err(Error::Authentication);
+        }
+        if snapshot.format_version != CATALOG_FORMAT_VERSION {
+            return Err(Error::Unsupported(format!(
+                "catalog format version {}",
+                snapshot.format_version
+            )));
+        }
+
+        self.in_transaction(|| {
+            let dataset = self.get_dataset(snapshot.dataset_id)?;
+            if dataset.vault_id != snapshot.vault_id {
+                return Err(Error::Integrity(format!(
+                    "snapshot {} dataset belongs to a different vault",
+                    snapshot.snapshot_id
+                )));
+            }
+            if let Some(parent_id) = snapshot.parent_snapshot_id {
+                let parent = self.get_snapshot(parent_id)?;
+                if parent.vault_id != snapshot.vault_id
+                    || parent.dataset_id != snapshot.dataset_id
+                {
+                    return Err(Error::Integrity(format!(
+                        "snapshot {parent_id} is not a parent from the same dataset"
+                    )));
+                }
+            }
+
+            let directory_rows = {
+                let mut statement = self.conn.prepare(
+                    "WITH RECURSIVE reachable(directory_id) AS ( \
+                         SELECT ?1 \
+                         UNION \
+                         SELECT de.child_directory_id FROM directory_entries de \
+                         JOIN reachable r ON r.directory_id = de.directory_id \
+                         WHERE de.child_directory_id IS NOT NULL \
+                     ) \
+                     SELECT r.directory_id, d.vault_id, d.format_version, d.entry_count, \
+                            (SELECT COUNT(*) FROM directory_entries counted \
+                             WHERE counted.directory_id = r.directory_id) \
+                     FROM reachable r \
+                     LEFT JOIN directories d ON d.directory_id = r.directory_id \
+                     ORDER BY r.directory_id",
+                )?;
+                let rows = statement.query_map(
+                    params![snapshot.root_directory_id.as_slice()],
+                    |row| {
+                        Ok((
+                            row.get::<_, Vec<u8>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    },
+                )?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let directory_count = directory_rows.len();
+            let mut present_directories = 0_usize;
+            let mut closure = BTreeSet::new();
+            for (id, vault, format_version, stored_entries, actual_entries) in directory_rows {
+                let id = digest_from(id)?;
+                if !closure.insert(id) {
+                    return Err(Error::Integrity(format!(
+                        "directory {} occurs more than once in the recursive closure",
+                        hex::encode(id)
+                    )));
+                }
+                let Some(vault) = vault else {
+                    return Err(Error::Integrity(format!(
+                        "reachable directory {} has not been imported",
+                        hex::encode(id)
+                    )));
+                };
+                present_directories += 1;
+                if uuid_of(&vault)? != self.vault_id
+                    || format_version != Some(i64::from(CATALOG_FORMAT_VERSION))
+                {
+                    return Err(Error::Integrity(format!(
+                        "reachable directory {} has incompatible identity or format",
+                        hex::encode(id)
+                    )));
+                }
+                if stored_entries != Some(actual_entries) {
+                    return Err(Error::Integrity(format!(
+                        "reachable directory {} has an incorrect stored entry count",
+                        hex::encode(id)
+                    )));
+                }
+            }
+            if directory_count == 0 || present_directories != directory_count {
+                return Err(Error::Integrity(
+                    "snapshot directory closure is incomplete".into(),
+                ));
+            }
+
+            let (entry_count, file_count, total_bytes, missing_file_nodes) = self.conn.query_row(
+                "WITH RECURSIVE reachable(directory_id) AS ( \
+                     SELECT ?1 \
+                     UNION ALL \
+                     SELECT de.child_directory_id FROM directory_entries de \
+                     JOIN reachable r ON r.directory_id = de.directory_id \
+                     WHERE de.child_directory_id IS NOT NULL \
+                 ) \
+                 SELECT COUNT(de.name), \
+                        COALESCE(SUM(CASE WHEN de.kind IN ('file','symlink') THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN de.kind = 'file' THEN f.original_size ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN de.kind IN ('file','symlink') AND f.file_id IS NULL THEN 1 ELSE 0 END), 0) \
+                 FROM reachable r \
+                 LEFT JOIN directory_entries de ON de.directory_id = r.directory_id \
+                 LEFT JOIN files f ON f.file_id = de.file_id",
+                params![snapshot.root_directory_id.as_slice()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )?;
+            if missing_file_nodes != 0 {
+                return Err(Error::Integrity(format!(
+                    "snapshot namespace has {missing_file_nodes} missing file node(s)"
+                )));
+            }
+            let entry_count = i64_to_u64(entry_count)?;
+            let file_count = i64_to_u64(file_count)?;
+            let total_plaintext_bytes = i64_to_u64(total_bytes)?;
+            if entry_count != snapshot.entry_count
+                || file_count != snapshot.file_count
+                || total_plaintext_bytes != snapshot.total_plaintext_bytes
+            {
+                return Err(Error::Integrity(format!(
+                    "snapshot {} namespace counts do not match its manifest",
+                    snapshot.snapshot_id
+                )));
+            }
+            let expected_manifest = manifest_checksum_for(
+                snapshot.dataset_id,
+                snapshot.parent_snapshot_id,
+                snapshot.created_unix,
+                snapshot.format_version,
+                &snapshot.root_directory_id,
+                entry_count,
+                file_count,
+                total_plaintext_bytes,
+            );
+            if expected_manifest != snapshot.manifest_checksum {
+                return Err(Error::Integrity(format!(
+                    "snapshot {} does not match its immutable manifest checksum",
+                    snapshot.snapshot_id
+                )));
+            }
+
+            let content_ids = {
+                let mut statement = self.conn.prepare(
+                    "WITH RECURSIVE reachable(directory_id) AS ( \
+                         SELECT ?1 \
+                         UNION \
+                         SELECT de.child_directory_id FROM directory_entries de \
+                         JOIN reachable r ON r.directory_id = de.directory_id \
+                         WHERE de.child_directory_id IS NOT NULL \
+                     ) \
+                     SELECT DISTINCT f.content_id FROM reachable r \
+                     JOIN directory_entries de ON de.directory_id = r.directory_id \
+                     JOIN files f ON f.file_id = de.file_id \
+                     WHERE f.content_id IS NOT NULL ORDER BY f.content_id",
+                )?;
+                let rows = statement.query_map(
+                    params![snapshot.root_directory_id.as_slice()],
+                    |row| row.get::<_, String>(0),
+                )?;
+                rows.map(|row| uuid_of(&row?)).collect::<Result<Vec<_>>>()?
+            };
+            let mut missing = Vec::new();
+            for content_id in content_ids {
+                if !self.content_is_archived(content_id)? {
+                    missing.push(content_id);
+                }
+            }
+            if snapshot.retained && !missing.is_empty() {
+                return Err(Error::NotArchived(format!(
+                    "snapshot {} has {} unarchived content(s), first {}",
+                    snapshot.snapshot_id,
+                    missing.len(),
+                    missing[0]
+                )));
+            }
+
+            let existing = self
+                .conn
+                .query_row(
+                    "SELECT snapshot_id, vault_id, dataset_id, parent_snapshot_id, created_unix, committed_unix, \
+                     root_directory_id, format_version, manifest_checksum, status, retained, entry_count, \
+                     file_count, total_plaintext_bytes FROM snapshots WHERE snapshot_id = ?1",
+                    params![snapshot.snapshot_id.to_string()],
+                    row_snapshot,
+                )
+                .optional()?
+                .transpose()?;
+            if let Some(existing) = existing {
+                if existing != *snapshot {
+                    return Err(Error::Integrity(format!(
+                        "snapshot {} conflicts with its existing catalog record",
+                        snapshot.snapshot_id
+                    )));
+                }
+                return Ok(missing);
+            }
+
+            let status = match snapshot.status {
+                SnapshotStatus::Prepared => "prepared",
+                SnapshotStatus::Complete => "complete",
+                SnapshotStatus::Failed => "failed",
+            };
+            self.conn.execute(
+                "INSERT INTO snapshots (snapshot_id, vault_id, dataset_id, parent_snapshot_id, created_unix, \
+                 committed_unix, root_directory_id, format_version, manifest_checksum, status, retained, \
+                 entry_count, file_count, total_plaintext_bytes) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    snapshot.snapshot_id.to_string(),
+                    snapshot.vault_id.to_string(),
+                    snapshot.dataset_id.to_string(),
+                    snapshot.parent_snapshot_id.map(|id| id.to_string()),
+                    snapshot.created_unix,
+                    snapshot.committed_unix,
+                    snapshot.root_directory_id.as_slice(),
+                    i64::from(snapshot.format_version),
+                    snapshot.manifest_checksum.as_slice(),
+                    status,
+                    i64::from(snapshot.retained),
+                    u64_to_i64(snapshot.entry_count)?,
+                    u64_to_i64(snapshot.file_count)?,
+                    u64_to_i64(snapshot.total_plaintext_bytes)?,
+                ],
+            )?;
+            self.log_transaction(
+                "recover",
+                "snapshot",
+                &snapshot.snapshot_id.to_string(),
+                None,
+            )?;
+            let namespace = self.list_namespace(snapshot.root_directory_id, MAX_PATH_DEPTH)?;
+            self.rebuild_search_index(snapshot.root_directory_id, &namespace)?;
+            Ok(missing)
         })
     }
 
@@ -1738,6 +2462,208 @@ impl Catalog {
 
     // -- namespace ---------------------------------------------------------
 
+    /// Export one immutable directory node for streaming catalog recovery.
+    pub fn recovery_directory(&self, directory_id: DirectoryId) -> Result<RecoveryDirectory> {
+        self.ensure_directory_exists(directory_id)?;
+        let entries = self
+            .directory_entries(directory_id)?
+            .into_iter()
+            .map(|entry| {
+                let reference = match entry.kind {
+                    EntryKind::Directory => entry.child_directory_id,
+                    EntryKind::File | EntryKind::Symlink => entry.file_id,
+                }
+                .ok_or_else(|| {
+                    Error::Integrity(format!(
+                        "directory entry {:?} has no {} reference",
+                        entry.name,
+                        entry.kind.name()
+                    ))
+                })?;
+                Ok(RecoveryDirectoryEntry {
+                    name: entry.name,
+                    kind: entry.kind,
+                    reference,
+                    metadata: entry.metadata,
+                    content_id: entry.content_id,
+                    plaintext_sha256: entry.plaintext_sha256,
+                    original_size: entry.original_size,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RecoveryDirectory {
+            directory_id,
+            entries,
+        })
+    }
+
+    /// Return the full reachable directory closure exactly once, children first.
+    pub fn recovery_directory_ids(&self, root: DirectoryId) -> Result<Vec<DirectoryId>> {
+        let mut output = Vec::new();
+        let mut visited = HashSet::new();
+        let mut active = HashSet::new();
+        let mut stack = vec![(root, false)];
+        while let Some((directory_id, children_done)) = stack.pop() {
+            if children_done {
+                active.remove(&directory_id);
+                visited.insert(directory_id);
+                output.push(directory_id);
+                continue;
+            }
+            if visited.contains(&directory_id) {
+                continue;
+            }
+            if !active.insert(directory_id) {
+                return Err(Error::Integrity(
+                    "cycle in content-addressed directory graph".into(),
+                ));
+            }
+            self.ensure_directory_exists(directory_id)?;
+            let entries = self.directory_entries(directory_id)?;
+            stack.push((directory_id, true));
+            for entry in entries.into_iter().rev() {
+                if entry.kind == EntryKind::Directory {
+                    let child = entry.child_directory_id.ok_or_else(|| {
+                        Error::Integrity(format!(
+                            "directory entry {:?} has no child reference",
+                            entry.name
+                        ))
+                    })?;
+                    stack.push((child, false));
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    /// Validate all deterministic and structural invariants of a recovery node.
+    ///
+    /// This performs no database access and is suitable for checking a node
+    /// before accepting it from an untrusted stream or Merkle path proof.
+    pub fn validate_recovery_directory(node: &RecoveryDirectory) -> Result<()> {
+        validated_recovery_entries(node).map(|_| ())
+    }
+
+    /// Import one immutable directory node after all of its children.
+    ///
+    /// Existing rows are reused, and in particular existing content durability
+    /// and archive locations are never changed by namespace recovery.
+    pub fn import_recovery_directory(&self, node: &RecoveryDirectory) -> Result<()> {
+        let encoded = validated_recovery_entries(node)?;
+        self.in_transaction(|| {
+            for entry in &node.entries {
+                if entry.kind == EntryKind::Directory {
+                    self.ensure_directory_exists(entry.reference).map_err(|_| {
+                        Error::Integrity(format!(
+                            "child directory {} for {:?} must be imported first",
+                            hex::encode(entry.reference),
+                            entry.name
+                        ))
+                    })?;
+                    continue;
+                }
+
+                let logical = LogicalEntry {
+                    path: entry.name.clone(),
+                    kind: entry.kind,
+                    metadata: entry.metadata.clone(),
+                    content_id: entry.content_id,
+                    plaintext_sha256: entry.plaintext_sha256,
+                    original_size: entry.original_size,
+                };
+                let leaf = build_leaf(self.vault_id, &logical)?;
+                if let Some(content_id) = leaf.content_id {
+                    let digest = leaf.plaintext_sha256.ok_or_else(|| {
+                        Error::Integrity("validated file content has no digest".into())
+                    })?;
+                    let size = leaf.original_size.ok_or_else(|| {
+                        Error::Integrity("validated file content has no size".into())
+                    })?;
+                    let existing: Option<(String, Vec<u8>, i64)> = self
+                        .conn
+                        .query_row(
+                            "SELECT vault_id, plaintext_sha256, original_size \
+                             FROM file_contents WHERE content_id = ?1",
+                            params![content_id.to_string()],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()?;
+                    if let Some((vault, stored_digest, stored_size)) = existing {
+                        if uuid_of(&vault)? != self.vault_id
+                            || digest_from(stored_digest)? != digest
+                            || i64_to_u64(stored_size)? != size
+                        {
+                            return Err(Error::Integrity(format!(
+                                "content {content_id} conflicts with its existing catalog record"
+                            )));
+                        }
+                    } else {
+                        let conflicting: Option<String> = self
+                            .conn
+                            .query_row(
+                                "SELECT content_id FROM file_contents \
+                                 WHERE vault_id = ?1 AND plaintext_sha256 = ?2 AND original_size = ?3",
+                                params![
+                                    self.vault_id.to_string(),
+                                    digest.as_slice(),
+                                    u64_to_i64(size)?
+                                ],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if let Some(conflicting) = conflicting {
+                            return Err(Error::Integrity(format!(
+                                "content identity is already cataloged as {conflicting}"
+                            )));
+                        }
+                    }
+                }
+                let mut ignored_stats = TreeStats::default();
+                self.persist_leaf(&leaf, &mut ignored_stats)?;
+            }
+
+            self.conn.execute(
+                "INSERT OR IGNORE INTO directories (directory_id, vault_id, entry_count, format_version, created_unix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    node.directory_id.as_slice(),
+                    self.vault_id.to_string(),
+                    u64_to_i64(encoded.len() as u64)?,
+                    i64::from(CATALOG_FORMAT_VERSION),
+                    now_unix(),
+                ],
+            )?;
+            for entry in &encoded {
+                let (file_id, child_id) = match entry.kind {
+                    EntryKind::Directory => (None, Some(entry.reference)),
+                    EntryKind::File | EntryKind::Symlink => (Some(entry.reference), None),
+                };
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO directory_entries (directory_id, name, kind, file_id, child_directory_id, \
+                     metadata_digest, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        node.directory_id.as_slice(),
+                        entry.name,
+                        entry.kind.name(),
+                        file_id.as_ref().map(|id| id.as_slice()),
+                        child_id.as_ref().map(|id| id.as_slice()),
+                        metadata_digest(&entry.metadata).as_slice(),
+                        serde_json::to_string(&entry.metadata)?,
+                    ],
+                )?;
+            }
+
+            let stored = self.recovery_directory(node.directory_id)?;
+            if !same_recovery_directory(node, &stored)? {
+                return Err(Error::Integrity(format!(
+                    "existing directory {} conflicts with the recovery node",
+                    hex::encode(node.directory_id)
+                )));
+            }
+            Ok(())
+        })
+    }
+
     /// List the namespace under `root` using an explicit iterative walk.
     pub fn list_namespace(
         &self,
@@ -1816,12 +2742,120 @@ impl Catalog {
         Ok(None)
     }
 
+    fn rebuild_search_index(&self, root: DirectoryId, namespace: &[NamespaceEntry]) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM search_index WHERE root_directory_id = ?1",
+            params![root.as_slice()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO search_index_roots (root_directory_id, entry_count) VALUES (?1, ?2)",
+            params![root.as_slice(), u64_to_i64(namespace.len() as u64)?],
+        )?;
+        for (position, entry) in namespace.iter().enumerate() {
+            self.conn.execute(
+                "INSERT INTO search_index (root_directory_id, path, normalized_path, traversal_order, \
+                 kind, directory_id, file_id, content_id, plaintext_sha256, original_size, metadata_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    root.as_slice(),
+                    entry.path,
+                    entry.path.to_lowercase(),
+                    u64_to_i64(position as u64)?,
+                    entry.kind.name(),
+                    entry.directory_id.as_ref().map(|id| id.as_slice()),
+                    entry.file_id.as_ref().map(|id| id.as_slice()),
+                    entry.content_id.map(|id| id.to_string()),
+                    entry.plaintext_sha256.as_ref().map(|digest| digest.as_slice()),
+                    entry.original_size.map(u64_to_i64).transpose()?,
+                    serde_json::to_string(&entry.metadata)?,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn find_indexed_paths(
+        &self,
+        root: DirectoryId,
+        needle: &str,
+        normalized: bool,
+    ) -> Result<Option<Vec<NamespaceEntry>>> {
+        let indexed: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT entry_count FROM search_index_roots WHERE root_directory_id = ?1",
+                params![root.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if indexed.is_none() {
+            return Ok(None);
+        }
+        let (column, needle) = if normalized {
+            ("normalized_path", needle.to_lowercase())
+        } else {
+            ("path", needle.to_string())
+        };
+        let sql = format!(
+            "SELECT path, kind, directory_id, file_id, content_id, plaintext_sha256, original_size, metadata_json \
+             FROM search_index WHERE root_directory_id = ?1 AND instr({column}, ?2) > 0 ORDER BY traversal_order"
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(params![root.as_slice(), needle], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (path, kind, directory_id, file_id, content_id, digest, size, metadata) = row?;
+            entries.push(NamespaceEntry {
+                path,
+                kind: EntryKind::from_name(&kind)?,
+                directory_id: opt_digest(directory_id)?,
+                file_id: opt_digest(file_id)?,
+                content_id: opt_uuid(content_id)?,
+                plaintext_sha256: opt_digest(digest)?,
+                original_size: size.map(i64_to_u64).transpose()?,
+                metadata: serde_json::from_str(&metadata)?,
+            });
+        }
+        Ok(Some(entries))
+    }
+
     /// Find namespace entries whose path contains `needle`.
     pub fn find_paths(&self, root: DirectoryId, needle: &str) -> Result<Vec<NamespaceEntry>> {
+        if let Some(entries) = self.find_indexed_paths(root, needle, false)? {
+            return Ok(entries);
+        }
         Ok(self
             .list_namespace(root, MAX_PATH_DEPTH)?
             .into_iter()
             .filter(|entry| entry.path.contains(needle))
+            .collect())
+    }
+
+    /// Case-insensitive search over the persistent normalized-path index.
+    pub fn find_paths_normalized(
+        &self,
+        root: DirectoryId,
+        needle: &str,
+    ) -> Result<Vec<NamespaceEntry>> {
+        if let Some(entries) = self.find_indexed_paths(root, needle, true)? {
+            return Ok(entries);
+        }
+        let needle = needle.to_lowercase();
+        Ok(self
+            .list_namespace(root, MAX_PATH_DEPTH)?
+            .into_iter()
+            .filter(|entry| entry.path.to_lowercase().contains(&needle))
             .collect())
     }
 
@@ -1834,6 +2868,8 @@ impl Catalog {
         for content_id in self.snapshot_content_ids(snapshot.root_directory_id)? {
             if let Some(location) = self.archive_location(content_id)? {
                 packs.insert(location.pack_id);
+            } else {
+                packs.extend(self.xl_required_pack_ids(content_id)?);
             }
         }
         Ok(packs.into_iter().collect())
@@ -2771,6 +3807,25 @@ impl Catalog {
         Ok(())
     }
 
+    fn ensure_directory_exists(&self, directory_id: DirectoryId) -> Result<()> {
+        let vault: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT vault_id FROM directories WHERE directory_id = ?1",
+                params![directory_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match vault {
+            Some(vault) if uuid_of(&vault)? == self.vault_id => Ok(()),
+            Some(_) => Err(Error::Authentication),
+            None => Err(Error::Integrity(format!(
+                "directory {} not found",
+                hex::encode(directory_id)
+            ))),
+        }
+    }
+
     fn directory_entries(&self, directory_id: DirectoryId) -> Result<Vec<EntryRow>> {
         let mut statement = self.conn.prepare(
             "SELECT de.name, de.kind, de.file_id, de.child_directory_id, de.metadata_json, \
@@ -2911,6 +3966,102 @@ fn build_leaf(vault_id: Uuid, entry: &LogicalEntry) -> Result<LeafNode> {
             entry.path
         ))),
     }
+}
+
+fn validated_recovery_entries(node: &RecoveryDirectory) -> Result<Vec<EncodedEntry>> {
+    let mut previous_name: Option<&[u8]> = None;
+    let mut encoded = Vec::with_capacity(node.entries.len());
+    for entry in &node.entries {
+        let components = validate_logical_path(&entry.name)?;
+        if components.len() != 1 {
+            return Err(Error::InvalidPath(PathBuf::from(&entry.name)));
+        }
+        if previous_name.is_some_and(|previous| previous >= entry.name.as_bytes()) {
+            return Err(Error::Integrity(format!(
+                "recovery directory names must be sorted and unique; {:?} is out of order or repeated",
+                entry.name
+            )));
+        }
+        previous_name = Some(entry.name.as_bytes());
+
+        let content_fields_valid = match entry.kind {
+            EntryKind::File => {
+                entry.content_id.is_some()
+                    && entry.plaintext_sha256.is_some()
+                    && entry.original_size.is_some()
+            }
+            EntryKind::Directory | EntryKind::Symlink => {
+                entry.content_id.is_none()
+                    && entry.plaintext_sha256.is_none()
+                    && entry.original_size.is_none()
+            }
+        };
+        if !content_fields_valid {
+            return Err(Error::Integrity(format!(
+                "recovery entry {:?} has content fields incompatible with {:?}",
+                entry.name, entry.kind
+            )));
+        }
+
+        if entry.kind != EntryKind::Directory {
+            let logical = LogicalEntry {
+                path: entry.name.clone(),
+                kind: entry.kind,
+                metadata: entry.metadata.clone(),
+                content_id: entry.content_id,
+                plaintext_sha256: entry.plaintext_sha256,
+                original_size: entry.original_size,
+            };
+            // A validated file always supplies its original content UUID, so
+            // build_leaf never consults this placeholder vault id.
+            let leaf = build_leaf(Uuid::nil(), &logical)?;
+            if leaf.file_id != entry.reference {
+                return Err(Error::Integrity(format!(
+                    "recovery entry {:?} has an incorrect deterministic file id",
+                    entry.name
+                )));
+            }
+        }
+        encoded.push(EncodedEntry {
+            name: entry.name.clone(),
+            kind: entry.kind,
+            reference: entry.reference,
+            metadata: entry.metadata.clone(),
+        });
+    }
+    let expected = directory_id_from(&encoded);
+    if expected != node.directory_id {
+        return Err(Error::Integrity(format!(
+            "recovery directory id {} does not match its canonical entries (expected {})",
+            hex::encode(node.directory_id),
+            hex::encode(expected)
+        )));
+    }
+    Ok(encoded)
+}
+
+fn same_recovery_directory(
+    expected: &RecoveryDirectory,
+    actual: &RecoveryDirectory,
+) -> Result<bool> {
+    if expected.directory_id != actual.directory_id
+        || expected.entries.len() != actual.entries.len()
+    {
+        return Ok(false);
+    }
+    for (expected, actual) in expected.entries.iter().zip(&actual.entries) {
+        if expected.name != actual.name
+            || expected.kind != actual.kind
+            || expected.reference != actual.reference
+            || expected.content_id != actual.content_id
+            || expected.plaintext_sha256 != actual.plaintext_sha256
+            || expected.original_size != actual.original_size
+            || serde_json::to_value(&expected.metadata)? != serde_json::to_value(&actual.metadata)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn directory_at_mut<'a>(
@@ -3194,6 +4345,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     ensure_column(conn, "content_locations", "dictionary_record_id TEXT")?;
     ensure_column(conn, "compaction_record_moves", "dictionary_record_id TEXT")?;
+    ensure_column(conn, "compaction_jobs", "replacement_bytes INTEGER")?;
+    ensure_column(
+        conn,
+        "compaction_jobs",
+        "measured_first_year_net_savings REAL",
+    )?;
     Ok(())
 }
 
@@ -3233,6 +4390,10 @@ CREATE TABLE IF NOT EXISTS datasets (
     description TEXT,
     created_unix INTEGER NOT NULL,
     UNIQUE (vault_id, name)
+);
+CREATE TABLE IF NOT EXISTS dataset_profiles (
+    dataset_id TEXT NOT NULL PRIMARY KEY REFERENCES datasets(dataset_id),
+    profile_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS file_contents (
     content_id TEXT NOT NULL PRIMARY KEY,
@@ -3293,6 +4454,26 @@ CREATE TABLE IF NOT EXISTS directory_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_directory_entries_file ON directory_entries(file_id);
 CREATE INDEX IF NOT EXISTS idx_directory_entries_child ON directory_entries(child_directory_id);
+CREATE TABLE IF NOT EXISTS search_index_roots (
+    root_directory_id BLOB NOT NULL PRIMARY KEY,
+    entry_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS search_index (
+    root_directory_id BLOB NOT NULL,
+    path TEXT NOT NULL,
+    normalized_path TEXT NOT NULL,
+    traversal_order INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    directory_id BLOB,
+    file_id BLOB,
+    content_id TEXT,
+    plaintext_sha256 BLOB,
+    original_size INTEGER,
+    metadata_json TEXT NOT NULL,
+    PRIMARY KEY (root_directory_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_search_index_normalized ON search_index(root_directory_id, normalized_path);
+CREATE INDEX IF NOT EXISTS idx_search_index_order ON search_index(root_directory_id, traversal_order);
 CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id TEXT NOT NULL PRIMARY KEY,
     vault_id TEXT NOT NULL REFERENCES vaults(vault_id),
@@ -3355,6 +4536,30 @@ CREATE TABLE IF NOT EXISTS content_locations (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_content_locations_archive ON content_locations(content_id) WHERE location_kind = 'archive';
 CREATE INDEX IF NOT EXISTS idx_content_locations_pack ON content_locations(pack_id);
+CREATE TABLE IF NOT EXISTS xl_parts (
+    content_id TEXT NOT NULL REFERENCES file_contents(content_id),
+    part_index INTEGER NOT NULL,
+    part_count INTEGER NOT NULL,
+    pack_id TEXT NOT NULL REFERENCES packs(pack_id),
+    record_id TEXT NOT NULL,
+    record_offset INTEGER NOT NULL,
+    record_length INTEGER NOT NULL,
+    part_offset INTEGER NOT NULL,
+    part_length INTEGER NOT NULL,
+    part_sha256 BLOB NOT NULL,
+    whole_sha256 BLOB NOT NULL,
+    whole_size INTEGER NOT NULL,
+    compressed_size INTEGER NOT NULL,
+    compression_algorithm TEXT NOT NULL,
+    encryption_algorithm TEXT NOT NULL,
+    key_reference TEXT NOT NULL,
+    required_json TEXT NOT NULL,
+    created_unix INTEGER NOT NULL,
+    PRIMARY KEY (content_id, part_index),
+    UNIQUE (pack_id),
+    UNIQUE (record_id)
+);
+CREATE INDEX IF NOT EXISTS idx_xl_parts_content ON xl_parts(content_id, part_index);
 CREATE TABLE IF NOT EXISTS pack_replicas (
     replica_id TEXT NOT NULL PRIMARY KEY,
     pack_id TEXT NOT NULL REFERENCES packs(pack_id),
@@ -3448,6 +4653,17 @@ CREATE TABLE IF NOT EXISTS integrity_checks (
     performed_unix INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_integrity_checks_target ON integrity_checks(target_kind, target_id);
+CREATE TABLE IF NOT EXISTS integrity_record_verification (
+    record_id TEXT NOT NULL PRIMARY KEY,
+    content_id TEXT NOT NULL,
+    last_verified_unix INTEGER NOT NULL,
+    result TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_integrity_record_time ON integrity_record_verification(last_verified_unix);
+CREATE TABLE IF NOT EXISTS integrity_mode_runs (
+    mode TEXT NOT NULL PRIMARY KEY,
+    last_completed_unix INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS transaction_log (
     entry_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     operation TEXT NOT NULL,
@@ -3513,4 +4729,67 @@ CREATE TABLE IF NOT EXISTS compaction_deletions (
     versions_deleted INTEGER NOT NULL,
     bytes_reclaimed INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pack_repairs (
+    repair_id TEXT NOT NULL PRIMARY KEY,
+    pack_id TEXT NOT NULL UNIQUE REFERENCES packs(pack_id),
+    source_replica_id TEXT NOT NULL REFERENCES pack_replicas(replica_id),
+    replacement_bucket TEXT NOT NULL,
+    replacement_key TEXT NOT NULL,
+    capsule_id TEXT NOT NULL,
+    full_pack_checksum BLOB NOT NULL,
+    target_snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id),
+    created_unix INTEGER NOT NULL,
+    published INTEGER NOT NULL DEFAULT 0,
+    generation_id TEXT
+);
+CREATE TABLE IF NOT EXISTS scan_evidence (
+    source_root BLOB NOT NULL,
+    source_path BLOB NOT NULL,
+    device TEXT NOT NULL,
+    inode TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_unix INTEGER NOT NULL,
+    mtime_nanos INTEGER NOT NULL,
+    ctime_unix INTEGER NOT NULL,
+    ctime_nanos INTEGER NOT NULL,
+    file_json TEXT NOT NULL,
+    last_full_hash_unix INTEGER NOT NULL,
+    PRIMARY KEY (source_root, source_path)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_evidence_root ON scan_evidence(source_root);
+CREATE TABLE IF NOT EXISTS backup_jobs (
+    job_id TEXT NOT NULL PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    dataset_id TEXT NOT NULL REFERENCES datasets(dataset_id),
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id),
+    source_root BLOB NOT NULL,
+    root_etag TEXT,
+    state TEXT NOT NULL,
+    skipped_files INTEGER NOT NULL,
+    skipped_bytes INTEGER NOT NULL,
+    created_unix INTEGER NOT NULL,
+    updated_unix INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_backup_jobs_fingerprint ON backup_jobs(fingerprint, state);
+CREATE TABLE IF NOT EXISTS backup_entries (
+    job_id TEXT NOT NULL REFERENCES backup_jobs(job_id),
+    entry_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS backup_file_records (
+    job_id TEXT NOT NULL REFERENCES backup_jobs(job_id),
+    content_id TEXT NOT NULL,
+    source_path BLOB NOT NULL,
+    file_json TEXT NOT NULL,
+    PRIMARY KEY (job_id, content_id)
+);
+CREATE TABLE IF NOT EXISTS backup_pack_jobs (
+    job_id TEXT NOT NULL REFERENCES backup_jobs(job_id),
+    sequence INTEGER NOT NULL,
+    pack_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    built_json TEXT,
+    pending_json TEXT,
+    PRIMARY KEY (job_id, sequence)
+);
+CREATE INDEX IF NOT EXISTS idx_backup_pack_jobs_pack ON backup_pack_jobs(pack_id);
 ";

@@ -33,6 +33,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
 // Limits
@@ -292,6 +293,8 @@ pub struct PutOptions {
     pub if_none_match: bool,
     /// Require the current object ETag to match before writing (S3 `If-Match`).
     pub expected_etag: Option<String>,
+    /// Immutable identity required when resuming a multipart pack upload.
+    pub multipart_manifest: Option<MultipartManifest>,
 }
 
 impl Default for PutOptions {
@@ -303,6 +306,7 @@ impl Default for PutOptions {
             multipart_part_size: DEFAULT_MULTIPART_PART_SIZE,
             if_none_match: false,
             expected_etag: None,
+            multipart_manifest: None,
         }
     }
 }
@@ -352,6 +356,12 @@ impl PutOptions {
     pub fn with_multipart(mut self, threshold: u64, part_size: usize) -> Self {
         self.multipart_threshold = threshold;
         self.multipart_part_size = part_size;
+        self
+    }
+
+    #[must_use]
+    pub fn with_multipart_manifest(mut self, manifest: MultipartManifest) -> Self {
+        self.multipart_manifest = Some(manifest);
         self
     }
 }
@@ -510,6 +520,7 @@ pub struct ObjectVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     S3,
+    S3Compatible,
     Local,
 }
 
@@ -518,6 +529,7 @@ impl BackendKind {
     pub const fn describe(self) -> &'static str {
         match self {
             Self::S3 => "s3",
+            Self::S3Compatible => "s3-compatible",
             Self::Local => "local (test-only)",
         }
     }
@@ -596,6 +608,53 @@ pub struct MultipartPart {
     pub checksum_sha256: Option<String>,
 }
 
+/// Immutable generation identity persisted alongside multipart progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartManifest {
+    pub schema_version: u16,
+    pub object_size: u64,
+    pub part_size: usize,
+    pub part_count: u32,
+    pub full_pack_checksum: [u8; 32],
+    pub capsule_id: Uuid,
+    pub source_snapshot_id: Uuid,
+}
+
+impl MultipartManifest {
+    #[must_use]
+    pub fn new(
+        object_size: u64,
+        plan: &MultipartPlan,
+        full_pack_checksum: [u8; 32],
+        capsule_id: Uuid,
+        source_snapshot_id: Uuid,
+    ) -> Self {
+        Self {
+            schema_version: 1,
+            object_size,
+            part_size: plan.part_size,
+            part_count: plan.part_count,
+            full_pack_checksum,
+            capsule_id,
+            source_snapshot_id,
+        }
+    }
+
+    pub fn validate(&self, object_size: u64, plan: &MultipartPlan) -> Result<()> {
+        if self.schema_version != 1
+            || self.object_size != object_size
+            || self.part_size != plan.part_size
+            || self.part_count != plan.part_count
+        {
+            return Err(Error::UnsafeOperation(
+                "multipart generation identity or geometry changed; refusing implicit resumption"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Serializable multipart upload state. Persisted after every part so an
 /// interrupted upload can be resumed, and so it can later be bound to the
 /// global catalog.
@@ -608,6 +667,8 @@ pub struct MultipartState {
     pub total_size: u64,
     pub parts: Vec<MultipartPart>,
     pub created_unix: i64,
+    #[serde(default)]
+    pub manifest: Option<MultipartManifest>,
 }
 
 impl MultipartState {
@@ -626,7 +687,34 @@ impl MultipartState {
             total_size,
             parts: Vec::new(),
             created_unix: now_unix(),
+            manifest: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_manifest(mut self, manifest: Option<MultipartManifest>) -> Self {
+        self.manifest = manifest;
+        self
+    }
+
+    pub fn validate_resume(
+        &self,
+        total_size: u64,
+        plan: &MultipartPlan,
+        manifest: Option<&MultipartManifest>,
+    ) -> Result<()> {
+        if self.total_size != total_size
+            || self.part_size != plan.part_size
+            || self.manifest.as_ref() != manifest
+        {
+            return Err(Error::UnsafeOperation(
+                "multipart upload identity changed; explicit abandonment is required before starting a new generation".into(),
+            ));
+        }
+        if let Some(manifest) = manifest {
+            manifest.validate(total_size, plan)?;
+        }
+        Ok(())
     }
 
     /// The next part number to upload, assuming contiguous parts from 1.
@@ -704,9 +792,27 @@ impl SqliteMultipartStore {
                  total_size   INTEGER NOT NULL,
                  parts_json   TEXT NOT NULL,
                  created_unix INTEGER NOT NULL,
+                 manifest_json TEXT,
                  PRIMARY KEY (bucket, key)
              );",
         )?;
+        let has_manifest = {
+            let mut statement = conn.prepare("PRAGMA table_info(multipart_uploads)")?;
+            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for column in columns {
+                if column? == "manifest_json" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_manifest {
+            conn.execute(
+                "ALTER TABLE multipart_uploads ADD COLUMN manifest_json TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 }
@@ -714,20 +820,26 @@ impl SqliteMultipartStore {
 impl MultipartStore for SqliteMultipartStore {
     fn save(&self, state: &MultipartState) -> Result<()> {
         let parts_json = serde_json::to_string(&state.parts)?;
+        let manifest_json = state
+            .manifest
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let conn = self
             .conn
             .lock()
             .map_err(|_| Error::Storage("multipart store lock poisoned".into()))?;
         conn.execute(
             "INSERT INTO multipart_uploads
-                 (bucket, key, upload_id, part_size, total_size, parts_json, created_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 (bucket, key, upload_id, part_size, total_size, parts_json, created_unix, manifest_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(bucket, key) DO UPDATE SET
                  upload_id = excluded.upload_id,
                  part_size = excluded.part_size,
                  total_size = excluded.total_size,
                  parts_json = excluded.parts_json,
-                 created_unix = excluded.created_unix",
+                 created_unix = excluded.created_unix,
+                 manifest_json = excluded.manifest_json",
             rusqlite::params![
                 state.bucket,
                 state.key,
@@ -736,6 +848,7 @@ impl MultipartStore for SqliteMultipartStore {
                 i64::try_from(state.total_size).unwrap_or(i64::MAX),
                 parts_json,
                 state.created_unix,
+                manifest_json,
             ],
         )?;
         Ok(())
@@ -747,9 +860,9 @@ impl MultipartStore for SqliteMultipartStore {
             .conn
             .lock()
             .map_err(|_| Error::Storage("multipart store lock poisoned".into()))?;
-        let row: Option<(String, i64, i64, String, i64)> = conn
+        let row: Option<(String, i64, i64, String, i64, Option<String>)> = conn
             .query_row(
-                "SELECT upload_id, part_size, total_size, parts_json, created_unix
+                "SELECT upload_id, part_size, total_size, parts_json, created_unix, manifest_json
                  FROM multipart_uploads WHERE bucket = ?1 AND key = ?2",
                 rusqlite::params![bucket, key],
                 |row| {
@@ -759,12 +872,13 @@ impl MultipartStore for SqliteMultipartStore {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
             .optional()?;
         row.map(
-            |(upload_id, part_size, total_size, parts_json, created_unix)| {
+            |(upload_id, part_size, total_size, parts_json, created_unix, manifest_json)| {
                 Ok(MultipartState {
                     bucket: bucket.to_string(),
                     key: key.to_string(),
@@ -773,6 +887,10 @@ impl MultipartStore for SqliteMultipartStore {
                     total_size: u64::try_from(total_size).unwrap_or(u64::MAX),
                     parts: serde_json::from_str(&parts_json)?,
                     created_unix,
+                    manifest: manifest_json
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?,
                 })
             },
         )
@@ -1916,24 +2034,41 @@ mod s3 {
         client: Client,
         multipart: Arc<dyn MultipartStore>,
         faults: Arc<FaultInjector>,
+        backend_kind: BackendKind,
     }
 
     impl S3Storage {
         /// Load AWS configuration using the standard provider chain plus the
         /// region and optional profile from `config`, and build a client.
         pub async fn from_config(config: &Config) -> Result<Self> {
+            let signing_region = config
+                .network
+                .signing_region
+                .as_deref()
+                .unwrap_or(&config.network.region);
             let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(aws_config::Region::new(config.network.region.clone()));
+                .region(aws_config::Region::new(signing_region.to_string()));
             if let Some(profile) = &config.network.aws_profile {
                 loader = loader.profile_name(profile.clone());
             }
             let shared = loader.load().await;
-            let s3_config = aws_sdk_s3::config::Builder::from(&shared).build();
+            let mut s3_builder = aws_sdk_s3::config::Builder::from(&shared);
+            if let Some(endpoint) = &config.network.endpoint_url {
+                s3_builder = s3_builder
+                    .endpoint_url(endpoint)
+                    .force_path_style(config.network.force_path_style);
+            }
+            let s3_config = s3_builder.build();
             let store = Arc::new(SqliteMultipartStore::open(&multipart_state_path(config))?);
             Ok(Self {
                 client: Client::from_conf(s3_config),
                 multipart: store,
                 faults: Arc::new(FaultInjector::new()),
+                backend_kind: if config.network.backend_label == "amazon-s3" {
+                    BackendKind::S3
+                } else {
+                    BackendKind::S3Compatible
+                },
             })
         }
 
@@ -1944,6 +2079,7 @@ mod s3 {
                 client,
                 multipart,
                 faults: Arc::new(FaultInjector::new()),
+                backend_kind: BackendKind::S3,
             }
         }
 
@@ -2089,21 +2225,18 @@ mod s3 {
             size: u64,
             plan: MultipartPlan,
         ) -> Result<ObjectIdentity> {
-            // Resume an existing job when the geometry still matches.
+            if let Some(manifest) = &options.multipart_manifest {
+                manifest.validate(size, &plan)?;
+            }
             let mut state = match self.multipart.load(&r.bucket, &r.key)? {
-                Some(existing)
-                    if existing.total_size == size && existing.part_size == plan.part_size =>
-                {
+                Some(existing) => {
+                    existing.validate_resume(size, &plan, options.multipart_manifest.as_ref())?;
                     existing
-                }
-                Some(_) => {
-                    self.multipart.remove(&r.bucket, &r.key)?;
-                    let upload_id = self.create_upload(r, options).await?;
-                    MultipartState::new(r, upload_id, plan.part_size, size)
                 }
                 None => {
                     let upload_id = self.create_upload(r, options).await?;
                     MultipartState::new(r, upload_id, plan.part_size, size)
+                        .with_manifest(options.multipart_manifest.clone())
                 }
             };
 
@@ -2115,7 +2248,8 @@ mod s3 {
                         self.abort_upload(r, &state.upload_id).await;
                         self.multipart.remove(&r.bucket, &r.key)?;
                         let upload_id = self.create_upload(r, options).await?;
-                        state = MultipartState::new(r, upload_id, plan.part_size, size);
+                        state = MultipartState::new(r, upload_id, plan.part_size, size)
+                            .with_manifest(options.multipart_manifest.clone());
                         created_new = true;
                     }
                 }
@@ -2308,7 +2442,7 @@ mod s3 {
     #[async_trait]
     impl ObjectStorage for S3Storage {
         fn kind(&self) -> BackendKind {
-            BackendKind::S3
+            self.backend_kind
         }
 
         async fn put_bytes(

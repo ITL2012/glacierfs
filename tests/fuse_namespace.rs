@@ -1,6 +1,6 @@
-use glacierpack::catalog::{EntryKind, NamespaceEntry};
-use glacierpack::fuse::SnapshotNamespace;
-use glacierpack::model::FileMetadata;
+use glacierfs::catalog::{EntryKind, NamespaceEntry};
+use glacierfs::fuse::SnapshotNamespace;
+use glacierfs::model::FileMetadata;
 use std::ffi::OsStr;
 use uuid::Uuid;
 

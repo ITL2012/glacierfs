@@ -1,7 +1,7 @@
-use glacierpack::config::Config;
-use glacierpack::model::SimilarityPolicy;
-use glacierpack::packing::{ScannedFile, group_files};
-use glacierpack::planner::{PacketPlanOptions, PlanAccuracy, plan_packets};
+use glacierfs::config::Config;
+use glacierfs::model::SimilarityPolicy;
+use glacierfs::packing::{ScannedFile, group_files};
+use glacierfs::planner::{PacketPlanOptions, PlanAccuracy, plan_packets};
 use std::fs;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -21,7 +21,7 @@ fn scanned_file(path: &std::path::Path, size: u64) -> ScannedFile {
         content_id: Uuid::new_v4(),
         plaintext_sha256: [0; 32],
         original_size: size,
-        metadata: glacierpack::model::FileMetadata {
+        metadata: glacierfs::model::FileMetadata {
             mode: 0o644,
             uid: 0,
             gid: 0,
@@ -31,6 +31,7 @@ fn scanned_file(path: &std::path::Path, size: u64) -> ScannedFile {
             symlink_target: None,
             extended_attributes: vec![],
         },
+        xl_part: None,
     }
 }
 
@@ -52,6 +53,16 @@ fn grouping_never_splits_a_file_and_respects_target_size() {
         .collect();
     assert_eq!(sizes, vec![500, 400, 600]);
     assert_eq!(groups.iter().map(|group| group.len()).sum::<usize>(), 4);
+    let capped = glacierfs::packing::group_files_with_record_cap(
+        &files,
+        4096,
+        8192,
+        SimilarityPolicy::SizeOnly,
+        2,
+    )
+    .unwrap();
+    assert_eq!(capped.len(), 2);
+    assert!(capped.iter().all(|group| group.len() <= 2));
 }
 
 #[test]
@@ -80,6 +91,15 @@ fn dry_run_indexes_deduplicates_and_exact_build_measures_real_pack_sizes() {
     assert!(report.compressed_bytes < report.unique_bytes);
     assert_eq!(
         report.packs.iter().map(|pack| pack.file_count).sum::<u64>(),
+        3
+    );
+    assert_eq!(
+        report
+            .packs
+            .iter()
+            .flat_map(|pack| &pack.files)
+            .filter(|file| file.xl_part.is_some())
+            .count(),
         2
     );
     let total: u64 = report.packs.iter().map(|pack| pack.total_pack_bytes).sum();

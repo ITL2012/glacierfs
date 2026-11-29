@@ -1,14 +1,14 @@
 services:
-  glacierpack:
+  glacierfs:
     build:
       context: .
       dockerfile: Dockerfile
-    image: glacierpack:local
+    image: glacierfs:local
     environment:
-      GLACIERPACK_CONFIG: /var/lib/glacierpack/config.toml
-      GLACIERPACK_RECOVERY_PASSPHRASE: ${GLACIERPACK_RECOVERY_PASSPHRASE:-}
+      GLACIERFS_CONFIG: /var/lib/glacierfs/config.toml
+      GLACIERFS_RECOVERY_PASSPHRASE: ${GLACIERFS_RECOVERY_PASSPHRASE:-}
     volumes:
-      - ${GLACIERPACK_HOME:-./.glacierpack}:/var/lib/glacierpack
+      - ${GLACIERFS_HOME:-./.glacierfs}:/var/lib/glacierfs
       - ${BACKUP_SOURCE:-./data}:/data:ro
-      - ${GLACIERPACK_REPORTS:-./reports}:/reports
+      - ${GLACIERFS_REPORTS:-./reports}:/reports
     command: ["--help"]

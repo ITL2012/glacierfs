@@ -1,5 +1,5 @@
 use clap::Parser;
-use glacierpack::cli::{Cli, run};
+use glacierfs::cli::{Cli, run};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -15,5 +15,25 @@ async fn main() -> anyhow::Result<()> {
     } else {
         subscriber.init();
     }
-    run(cli).await
+    let structured_errors = cli.json || cli.status_schema;
+    let result = run(cli).await;
+    glacierfs::telemetry::shutdown();
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if structured_errors => {
+            let code = error
+                .downcast_ref::<glacierfs::Error>()
+                .map_or("other", glacierfs::Error::code);
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "schema_version": 1,
+                    "generated_at_unix": glacierfs::storage::now_unix(),
+                    "error": {"code": code, "message": error.to_string()},
+                })
+            );
+            std::process::exit(1);
+        }
+        Err(error) => Err(error),
+    }
 }

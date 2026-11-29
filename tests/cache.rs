@@ -1,7 +1,7 @@
-use glacierpack::cache::{Cache, CacheTier};
-use glacierpack::config::CacheConfig;
-use glacierpack::keys::Keyring;
-use glacierpack::storage::{LocalStorage, ObjectRef, ObjectStorage, PutOptions};
+use glacierfs::cache::{Cache, CacheTier};
+use glacierfs::config::CacheConfig;
+use glacierfs::keys::Keyring;
+use glacierfs::storage::{LocalStorage, ObjectRef, ObjectStorage, PutOptions};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::sync::Arc;
@@ -15,7 +15,8 @@ fn cache_config(root: &TempDir, maximum_bytes: u64) -> CacheConfig {
         maximum_age_days: 30,
         hot_cache_enabled: true,
         populate_hot_on_restore: false,
-        cold_read_policy: glacierpack::config::ColdReadPolicy::PendingError,
+        cold_read_policy: glacierfs::config::ColdReadPolicy::PendingError,
+        pin_new_content: false,
     }
 }
 

@@ -1,6 +1,14 @@
 # GlacierFS improvement backlog — 2026-11-28 review
 
-This supersedes the earlier 24-item implemented backlog. It reviews the original working tree, including its uncommitted and untracked implementation files, rather than only commit `f63ebd5`. This branch contains the review document only; source references identify the reviewed tree and no source fixes are included.
+This supersedes the earlier 24-item implemented backlog. It reviews the original working tree, including its uncommitted and untracked implementation files, rather than only commit `f63ebd5`. Source references identify the reviewed tree. This branch now also contains the correctness-phase implementation described below.
+
+## Implementation status — 2026-11-29
+
+Items 1–6 are implemented on this branch. Checkpoint jobs are bound to dataset and resolved policy identity, resume compares a fresh complete source scan before reusing pack artifacts, checkpoint paths use byte storage, directory metadata is finalized after descendants, completed snapshot timestamps are preserved, repair scratch uses a cleanup guard, and non-forced repair requires a confirmed missing primary.
+
+Validation after the changes: 141 tests passed in both debug and release modes on macOS; formatting, the documented Clippy gate, `git diff --check`, and the telemetry build passed. The no-default-features build passed with the pre-existing `unused_mut` warning at `src/cli.rs:415`. A Linux-only non-UTF-8 checkpoint integration test was added but could not be run on this host; the platform-independent Unix fingerprint test passed. No live AWS, Linux FUSE, or Docker validation was added.
+
+The cost, scaling, and deployment-validation items remain open.
 
 ## Executive assessment
 
@@ -201,7 +209,7 @@ Do this incrementally with behavior-preserving tests, not as a large rewrite mix
 - Add the four reproduced bugs as permanent integration tests, then fault-inject every checkpoint transition.
 - Keep the documented Clippy gate clean. Address pedantic casts in small reviewed batches where they clarify numeric invariants rather than suppressing the whole category forever.
 - Remove the no-AWS `unused_mut` warning at `src/cli.rs:415`.
-- Update implementation counts and claims from actual command output; the existing documents still say 133 tests while the current suites run 134.
+- Keep implementation counts and claims tied to actual command output instead of copying historical totals.
 - The redundant `file_metadata.symlink_target` write is lossy (`src/catalog.rs:3785-3802`) although active namespace JSON is lossless. Remove the legacy column through a migration or make its encoding consistent so future readers cannot accidentally use corrupted metadata.
 
 ### 19. Validate the real deployment matrix before production claims
@@ -216,7 +224,7 @@ Decide and document whether xattrs, ACLs, sparse files, hard links, ownership re
 
 | Phase | Deliverables | Exit gate |
 |---|---|---|
-| **0: correctness** | Items 1–6 | All reproduced cases become passing regression tests; debug/release suites remain green; no checkpoint can cross dataset/policy identity |
+| **0: correctness — implemented locally** | Items 1–6 | Reproduced cases are regression tests; 141 debug and 141 release tests pass on macOS; checkpoint dataset/policy identity is enforced |
 | **1: trustworthy economics** | Items 7–13 | Golden storage-class/retention/cache/mirror cases; all applicable charges are priced, explicitly unknown, or zero-by-rule |
 | **2: scale and operability** | Items 14–18 | Near-linear cache behavior, bounded measured recovery memory, CI feature matrix, clean upgrade fixtures |
 | **3: production evidence** | Items 19–20 | Authorized AWS and Linux results with budgets and acceptance reports; supported metadata scope documented |

@@ -1,4 +1,4 @@
-use glacierpack::profile::{SMALL_FILE_THRESHOLD_BYTES, WorkloadProfile, profile_path};
+use glacierfs::profile::{SMALL_FILE_THRESHOLD_BYTES, WorkloadProfile, profile_path};
 use std::fs;
 use tempfile::TempDir;
 

@@ -12,13 +12,16 @@ pub const MAX_FILES_PER_PACK: usize = 100_000;
 pub const PACK_METADATA_RESERVE: u64 = 1024 * 1024;
 const SAMPLE_BYTES: usize = 4096;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScannedFile {
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub source_path: PathBuf,
     pub content_id: Uuid,
     pub plaintext_sha256: [u8; 32],
     pub original_size: u64,
     pub metadata: FileMetadata,
+    #[serde(default)]
+    pub xl_part: Option<crate::pack::XlPart>,
 }
 
 pub fn group_files(
@@ -27,6 +30,25 @@ pub fn group_files(
     max_pack_size: u64,
     similarity: SimilarityPolicy,
 ) -> Result<Vec<Vec<ScannedFile>>> {
+    group_files_with_record_cap(
+        files,
+        target_pack_size,
+        max_pack_size,
+        similarity,
+        MAX_FILES_PER_PACK,
+    )
+}
+
+pub fn group_files_with_record_cap(
+    files: &[ScannedFile],
+    target_pack_size: u64,
+    max_pack_size: u64,
+    similarity: SimilarityPolicy,
+    record_cap: usize,
+) -> Result<Vec<Vec<ScannedFile>>> {
+    if record_cap == 0 || record_cap > MAX_FILES_PER_PACK {
+        return Err(Error::Configuration("invalid pack record cap".into()));
+    }
     if target_pack_size == 0 || target_pack_size > max_pack_size {
         return Err(Error::Configuration("invalid target/max pack size".into()));
     }
@@ -73,14 +95,14 @@ pub fn group_files(
         }
         let exceeds_target = !current.is_empty()
             && (current_bytes.saturating_add(file.original_size) > target_pack_size
-                || current.len() >= MAX_FILES_PER_PACK);
+                || current.len() >= record_cap);
         if exceeds_target {
             groups.push(std::mem::take(&mut current));
             current_bytes = 0;
         }
         current_bytes = current_bytes.saturating_add(file.original_size);
         current.push(file);
-        if current_bytes >= target_pack_size || current.len() >= MAX_FILES_PER_PACK {
+        if current_bytes >= target_pack_size || current.len() >= record_cap {
             groups.push(std::mem::take(&mut current));
             current_bytes = 0;
         }

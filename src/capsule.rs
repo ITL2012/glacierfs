@@ -60,6 +60,8 @@ pub struct PackCapsule {
     pub total_compressed_bytes: u64,
     pub total_encrypted_bytes: u64,
     pub records: Vec<crate::pack::PackRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xl_manifest: Option<crate::pack::XlPackManifest>,
     pub aliases: Vec<NamespaceEntry>,
     pub replicas: Vec<CapsuleReplica>,
 }
@@ -149,6 +151,12 @@ impl PackCapsule {
                 "capsule aggregate sizes are inconsistent".into(),
             ));
         }
+        if let Some(manifest) = &self.xl_manifest {
+            if self.records.len() != 1 || manifest.current()?.pack_id != self.pack_id {
+                return Err(Error::Integrity("capsule XL identity mismatch".into()));
+            }
+            manifest.validate_record(&self.records[0])?;
+        }
         Ok(())
     }
 }
@@ -192,6 +200,7 @@ pub fn seal_capsule(
         total_compressed_bytes: index.total_compressed_bytes,
         total_encrypted_bytes: index.total_encrypted_bytes,
         records: index.records.clone(),
+        xl_manifest: index.xl_manifest.clone(),
         aliases: spec.aliases.clone(),
         replicas: spec.replicas.clone(),
     };

@@ -1,15 +1,16 @@
 [package]
-name = "glacierpack"
+name = "glacierfs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
-description = "Encrypted, file-atomic backup filesystem for Amazon S3 Glacier"
+description = "GlacierFS: encrypted backup filesystem with recoverable GlacierPack bundles"
 license = "MPL-2.0"
 
 [features]
 default = ["aws"]
 aws = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-sdk-pricing"]
 fuse = ["dep:fuser", "dep:libc"]
+telemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 
 [dependencies]
 anyhow = "1.0"
@@ -31,7 +32,11 @@ futures = "0.3"
 hex = "0.4"
 hkdf = "0.12"
 libc = { version = "0.2", optional = true }
+opentelemetry = { version = "0.30", optional = true }
+opentelemetry_sdk = { version = "0.30", features = ["rt-tokio"], optional = true }
+opentelemetry-otlp = { version = "0.30", features = ["grpc-tonic"], optional = true }
 rand = "0.8"
+rayon = "1.11"
 rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl", "modern_sqlite"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

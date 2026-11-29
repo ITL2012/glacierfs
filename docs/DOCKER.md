@@ -5,7 +5,7 @@ The multi-stage `Dockerfile` runs the full test suite on Linux, builds the relea
 ## Build
 
 ```sh
-docker build -t glacierpack:local .
+docker build -t glacierfs:local .
 ```
 
 No Docker/Podman runtime is installed on the development host used for this implementation, so this image definition is not claimed to have been built here. The normal Rust tests and release build are run directly on the host.
@@ -15,24 +15,24 @@ No Docker/Podman runtime is installed on the development host used for this impl
 Use a persistent vault directory and mount source data read-only:
 
 ```sh
-mkdir -p .glacierpack reports data
-export GLACIERPACK_RECOVERY_PASSPHRASE='your-long-recovery-passphrase'
+mkdir -p .glacierfs reports data
+export GLACIERFS_RECOVERY_PASSPHRASE='your-long-recovery-passphrase'
 
 docker run --rm \
-  -e GLACIERPACK_RECOVERY_PASSPHRASE \
-  -v "$PWD/.glacierpack:/var/lib/glacierpack" \
+  -e GLACIERFS_RECOVERY_PASSPHRASE \
+  -v "$PWD/.glacierfs:/var/lib/glacierfs" \
   -v "$PWD/data:/data:ro" \
-  glacierpack:local init \
-    --home /var/lib/glacierpack \
+  glacierfs:local init \
+    --home /var/lib/glacierfs \
     --archive-bucket my-archive \
     --cache-bucket my-cache \
     --catalog-bucket my-metadata
 
 docker run --rm \
-  -v "$PWD/.glacierpack:/var/lib/glacierpack:ro" \
+  -v "$PWD/.glacierfs:/var/lib/glacierfs:ro" \
   -v "$PWD/data:/data:ro" \
   -v "$PWD/reports:/reports" \
-  glacierpack:local packet-plan /data --exact \
+  glacierfs:local packet-plan /data --exact \
     --output /reports/packet-plan.json
 ```
 
@@ -42,7 +42,7 @@ The packet planner needs no AWS access and uploads nothing. Exact mode writes te
 
 Use the standard AWS provider chain. Do not build credentials into the image or commit them in Compose files. Prefer an IAM role, a credential process, or a read-only mounting of an AWS profile with carefully scoped temporary credentials. Source data should normally remain read-only; the vault directory must be writable for backup, recovery, and cache operations.
 
-`docker-compose.yml` is a convenience wrapper only. Set `BACKUP_SOURCE`, `GLACIERPACK_HOME`, and `GLACIERPACK_REPORTS` for local paths. Do not leave an empty recovery passphrase on an actual backup command.
+`docker-compose.yml` is a convenience wrapper only. Set `BACKUP_SOURCE`, `GLACIERFS_HOME`, and `GLACIERFS_REPORTS` for local paths. Do not leave an empty recovery passphrase on an actual backup command.
 
 ## FUSE
 
@@ -53,12 +53,12 @@ docker run --rm -it \
   --device /dev/fuse \
   --cap-add SYS_ADMIN \
   --security-opt apparmor:unconfined \
-  -e GLACIERPACK_RECOVERY_PASSPHRASE \
-  -v "$PWD/.glacierpack:/var/lib/glacierpack" \
+  -e GLACIERFS_RECOVERY_PASSPHRASE \
+  -v "$PWD/.glacierfs:/var/lib/glacierfs" \
   -v "$PWD/mount:/mnt/glacier" \
-  glacierpack:local mount DATASET /mnt/glacier
+  glacierfs:local mount DATASET /mnt/glacier
 ```
 
 Container mount propagation and user-namespace policy are host-specific. Do not weaken host security merely to avoid configuring them correctly. The current adapter is read-only; writable COW is not claimed.
 
-The image contains `fuse3`. `glacierpack unmount` tries `fusermount3` before `fusermount` for compatibility.
+The image contains `fuse3`. `glacierfs unmount` tries `fusermount3` before `fusermount` for compatibility. CPU, temporary-disk, and network parallelism are configured through `[performance]` in the vault's TOML file; container resource limits should be coordinated with those worker settings.

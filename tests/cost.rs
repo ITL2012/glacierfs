@@ -1,9 +1,9 @@
-use glacierpack::cost::{
+use glacierfs::cost::{
     CANDIDATE_PACK_SIZES, ClassPricing, CostOptions, RegionalPricing, RestoreWorkload,
     optimize_packing, simulate_candidate, simulate_pack_layout,
 };
-use glacierpack::model::{ProtectionMode, StorageClass};
-use glacierpack::profile::WorkloadProfile;
+use glacierfs::model::{ProtectionMode, StorageClass};
+use glacierfs::profile::WorkloadProfile;
 use tempfile::TempDir;
 
 const MIB: u64 = 1024 * 1024;
@@ -45,7 +45,7 @@ fn complete_pricing() -> RegionalPricing {
     pricing
 }
 
-fn line(simulation: &glacierpack::cost::PackSimulation, name: &str) -> f64 {
+fn line(simulation: &glacierfs::cost::PackSimulation, name: &str) -> f64 {
     simulation
         .lines
         .iter()
@@ -214,7 +214,7 @@ fn price_product(usage: &str, unit: &str, price: &str, class: &str) -> String {
 
 #[test]
 fn official_product_documents_map_known_prices_and_leave_conflicts_unknown() {
-    use glacierpack::cost::parse_price_products;
+    use glacierfs::cost::parse_price_products;
     let documents = vec![
         price_product(
             "TimedStorage-GDA-ByteHrs",

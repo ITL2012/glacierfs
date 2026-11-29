@@ -1,12 +1,12 @@
 //! Integration tests for the SQLCipher local catalog and COW snapshot namespace.
 
-use glacierpack::catalog::{
+use glacierfs::catalog::{
     Catalog, EntryKind, LogicalEntry, PackInsert, PackState, SnapshotSpec, SnapshotStatus,
     content_id_for, validate_logical_path,
 };
-use glacierpack::keys::Keyring;
-use glacierpack::model::{FileMetadata, ProtectionMode, StorageClass};
-use glacierpack::pack::{DEFAULT_FRAME_SIZE, PackBuildInput, build_pack};
+use glacierfs::keys::Keyring;
+use glacierfs::model::{FileMetadata, ProtectionMode, StorageClass};
+use glacierfs::pack::{DEFAULT_FRAME_SIZE, PackBuildInput, build_pack};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,6 +91,7 @@ fn build_and_insert(
             plaintext_sha256: item.sha,
             original_size: item.data.len() as u64,
             metadata: metadata(),
+            xl_part: None,
         });
     }
     let pack_path = dir.join(format!("{name}.gpk"));
@@ -126,7 +127,7 @@ fn wrong_database_key_is_rejected_and_right_key_reopens() {
     }
     let error = Catalog::open(&tmp.path().join("catalog.db"), vault, &[0xAB; 32]).unwrap_err();
     assert!(
-        matches!(error, glacierpack::Error::Authentication),
+        matches!(error, glacierfs::Error::Authentication),
         "wrong key should be an authentication failure, got {error:?}"
     );
 
@@ -211,7 +212,7 @@ fn three_aliases_share_one_physical_location() {
     assert_eq!(found.content_id, content_id);
     assert_eq!(
         found.durability,
-        glacierpack::model::Durability::ArchivedAndVerified
+        glacierfs::model::Durability::ArchivedAndVerified
     );
     let location = found.location.expect("archive location");
     assert_eq!(location.pack_id, pack);
@@ -528,7 +529,7 @@ fn invalid_and_colliding_paths_are_rejected() {
             .prepare_snapshot(&SnapshotSpec::new(dataset), &entries)
             .unwrap_err();
         assert!(
-            matches!(error, glacierpack::Error::InvalidPath(_)),
+            matches!(error, glacierfs::Error::InvalidPath(_)),
             "expected InvalidPath, got {error:?}"
         );
     };
@@ -548,7 +549,7 @@ fn invalid_and_colliding_paths_are_rejected() {
         file_entry("collide/child", &content_a),
     ]);
 
-    let deep = (0..(glacierpack::catalog::MAX_PATH_DEPTH + 1))
+    let deep = (0..(glacierfs::catalog::MAX_PATH_DEPTH + 1))
         .map(|index| format!("level{index}"))
         .collect::<Vec<_>>()
         .join("/");
@@ -584,7 +585,7 @@ fn incomplete_pack_cannot_complete_a_snapshot() {
     // No pack at all yet.
     let error = catalog.complete_snapshot(prepared.snapshot_id).unwrap_err();
     assert!(
-        matches!(error, glacierpack::Error::NotArchived(_)),
+        matches!(error, glacierfs::Error::NotArchived(_)),
         "expected NotArchived, got {error:?}"
     );
 
@@ -900,6 +901,7 @@ fn replicas_capsules_and_jobs_are_persisted() {
         plaintext_sha256: payload.sha,
         original_size: payload.data.len() as u64,
         metadata: metadata(),
+        xl_part: None,
     });
     let built = build_pack(
         &tmp.path().join("aux.gpk"),
@@ -910,7 +912,7 @@ fn replicas_capsules_and_jobs_are_persisted() {
     )
     .unwrap();
 
-    let capsule = glacierpack::catalog::CapsuleInput {
+    let capsule = glacierfs::catalog::CapsuleInput {
         capsule_id: Uuid::new_v4(),
         bucket: "catalog-bucket".into(),
         object_key: "capsules/aux.cap".into(),
@@ -1018,4 +1020,54 @@ fn replicas_capsules_and_jobs_are_persisted() {
     );
 
     catalog.complete_snapshot(prepared.snapshot_id).unwrap();
+}
+
+#[test]
+fn persistent_search_index_matches_namespace_without_directory_traversal() {
+    let tmp = TempDir::new().unwrap();
+    let vault = Uuid::new_v4();
+    let catalog = open_catalog(tmp.path(), vault);
+    let dataset = catalog.create_dataset("search", None, None).unwrap();
+    let payload = content(vault, b"indexed payload");
+    let prepared = catalog
+        .prepare_snapshot(
+            &SnapshotSpec::new(dataset),
+            &[
+                file_entry("Documents/Report.TXT", &payload),
+                file_entry("Documents/nested/other.txt", &payload),
+                LogicalEntry::directory("Empty", metadata()),
+            ],
+        )
+        .unwrap();
+    let expected = catalog
+        .find_paths(prepared.root_directory_id, "Report")
+        .unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].path, "Documents/Report.TXT");
+    let indexed: i64 = catalog
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM search_index WHERE root_directory_id = ?1",
+            [prepared.root_directory_id.as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, 5);
+
+    catalog
+        .connection()
+        .execute("DELETE FROM directory_entries", [])
+        .unwrap();
+    let indexed_result = catalog
+        .find_paths(prepared.root_directory_id, "Report")
+        .unwrap();
+    assert_eq!(indexed_result[0].path, expected[0].path);
+    assert_eq!(
+        indexed_result[0].metadata.modified_unix,
+        expected[0].metadata.modified_unix
+    );
+    let normalized = catalog
+        .find_paths_normalized(prepared.root_directory_id, "report.txt")
+        .unwrap();
+    assert_eq!(normalized.len(), 1);
 }

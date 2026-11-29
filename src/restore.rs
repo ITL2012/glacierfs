@@ -3,16 +3,27 @@
 use crate::catalog::{Catalog, EntryKind, NamespaceEntry};
 use crate::config::{ColdReadPolicy, RestoreConfig};
 use crate::keys::Keyring;
-use crate::model::{RecordLocation, StorageClass};
+use crate::model::{CompressionAlgorithm, EncryptionAlgorithm, RecordLocation, StorageClass};
 use crate::pack::{PackRecord, extract_record_range};
 use crate::storage::{ObjectRef, ObjectStorage, RestoreStatus, RestoreTier, now_unix};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XlRestorePart {
+    pub location: RecordLocation,
+    pub part_index: u32,
+    pub part_count: u32,
+    pub part_offset: u64,
+    pub part_length: u64,
+    pub part_sha256: [u8; 32],
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreFilePlan {
@@ -20,6 +31,8 @@ pub struct RestoreFilePlan {
     pub content_id: Uuid,
     pub pack_id: Uuid,
     pub location: RecordLocation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xl_parts: Vec<XlRestorePart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +75,11 @@ pub struct RestoreReport {
     pub unique_contents_downloaded: u64,
     pub packs_downloaded_from: u64,
     pub bytes_downloaded: u64,
+    pub record_bytes_downloaded: u64,
+    pub downloaded_gap_bytes: u64,
+    pub range_requests: u64,
+    pub coalesced_range_requests: u64,
+    #[serde(with = "crate::path_encoding::pathbuf_vec_serde")]
     pub destinations: Vec<PathBuf>,
 }
 
@@ -73,6 +91,8 @@ pub struct RestoreOptions {
     pub poll_seconds: u64,
     pub maximum_wait_seconds: u64,
     pub scratch_directory: PathBuf,
+    pub coalesce_gap_bytes: u64,
+    pub coalesce_max_bytes: u64,
 }
 
 impl RestoreOptions {
@@ -80,10 +100,12 @@ impl RestoreOptions {
         Ok(Self {
             tier: parse_tier(&config.tier)?,
             restored_copy_days: config.restored_copy_days,
-            cold_read_policy: ColdReadPolicy::Wait,
+            cold_read_policy: config.cold_read_policy.unwrap_or(ColdReadPolicy::Wait),
             poll_seconds: config.poll_seconds,
             maximum_wait_seconds: config.maximum_wait_seconds,
             scratch_directory,
+            coalesce_gap_bytes: config.coalesce_gap_bytes,
+            coalesce_max_bytes: config.coalesce_max_bytes,
         })
     }
 }
@@ -146,6 +168,48 @@ pub fn validate_retrieval_tier(storage_class: StorageClass, tier: RestoreTier) -
     }
 }
 
+fn validate_xl_parts(parts: &[crate::catalog::XlContentPart]) -> Result<()> {
+    let Some(first) = parts.first() else {
+        return Err(Error::NotArchived(
+            "XL content has no archived parts".into(),
+        ));
+    };
+    if parts.len() != first.part_count as usize {
+        return Err(Error::NotArchived(format!(
+            "XL series has {} of {} required parts",
+            parts.len(),
+            first.part_count
+        )));
+    }
+    let mut expected_offset = 0_u64;
+    let mut required = BTreeSet::new();
+    for (index, part) in parts.iter().enumerate() {
+        if part.part_index as usize != index
+            || part.part_count != first.part_count
+            || part.part_offset != expected_offset
+            || part.part_length == 0
+            || part.required_packs.len() != first.part_count as usize
+        {
+            return Err(Error::Integrity("XL part list is incomplete".into()));
+        }
+        required.extend(
+            part.required_packs
+                .iter()
+                .map(|reference| reference.pack_id),
+        );
+        expected_offset = expected_offset
+            .checked_add(part.part_length)
+            .ok_or_else(|| Error::Integrity("XL restore size overflow".into()))?;
+    }
+    if required.len() != parts.len() || required != parts.iter().map(|part| part.pack_id).collect()
+    {
+        return Err(Error::Integrity(
+            "XL manifest does not reference every required pack".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn plan_restore(
     catalog: &Catalog,
     storage: &dyn ObjectStorage,
@@ -192,29 +256,69 @@ pub async fn plan_restore(
                     Error::Integrity("snapshot file has no content identifier".into())
                 })?;
                 let content = catalog.get_content(content_id)?;
-                let location = content.location.ok_or_else(|| {
-                    Error::NotArchived(format!("content {content_id} has no archive location"))
-                })?;
-                let record = catalog
-                    .list_pack_records(location.pack_id)?
-                    .into_iter()
-                    .find(|record| record.record_id == location.record_id)
-                    .ok_or_else(|| {
-                        Error::Integrity(format!(
-                            "record {} is absent from pack {}",
-                            location.record_id, location.pack_id
-                        ))
-                    })?;
-                records_by_pack
-                    .entry(location.pack_id)
-                    .or_default()
-                    .insert(record.record_id, record);
+                let (pack_id, location, xl_parts) = if let Some(location) = content.location {
+                    let record = catalog
+                        .list_pack_records(location.pack_id)?
+                        .into_iter()
+                        .find(|record| record.record_id == location.record_id)
+                        .ok_or_else(|| {
+                            Error::Integrity(format!(
+                                "record {} is absent from pack {}",
+                                location.record_id, location.pack_id
+                            ))
+                        })?;
+                    records_by_pack
+                        .entry(location.pack_id)
+                        .or_default()
+                        .insert(record.record_id, record);
+                    (location.pack_id, location, Vec::new())
+                } else {
+                    let parts = catalog.xl_parts_for_content(content_id)?;
+                    validate_xl_parts(&parts)?;
+                    let mut restore_parts = Vec::new();
+                    for part in &parts {
+                        let record = catalog
+                            .list_pack_records(part.pack_id)?
+                            .into_iter()
+                            .find(|record| record.record_id == part.record_id)
+                            .ok_or_else(|| {
+                                Error::Integrity(format!(
+                                    "XL record {} is absent from pack {}",
+                                    part.record_id, part.pack_id
+                                ))
+                            })?;
+                        records_by_pack
+                            .entry(part.pack_id)
+                            .or_default()
+                            .insert(record.record_id, record);
+                        restore_parts.push(XlRestorePart {
+                            location: RecordLocation {
+                                pack_id: part.pack_id,
+                                record_id: part.record_id,
+                                record_offset: part.record_offset,
+                                record_length: part.record_length,
+                            },
+                            part_index: part.part_index,
+                            part_count: part.part_count,
+                            part_offset: part.part_offset,
+                            part_length: part.part_length,
+                            part_sha256: part.part_sha256,
+                        });
+                    }
+                    let first = restore_parts.first().expect("XL parts are nonempty");
+                    (
+                        first.location.pack_id,
+                        first.location.clone(),
+                        restore_parts,
+                    )
+                };
                 unique_contents.insert(content_id);
                 files.push(RestoreFilePlan {
                     entry,
                     content_id,
-                    pack_id: location.pack_id,
+                    pack_id,
                     location,
+                    xl_parts,
                 });
             }
         }
@@ -317,10 +421,15 @@ pub async fn execute_restore(
         unique_contents_downloaded: 0,
         packs_downloaded_from: 0,
         bytes_downloaded: 0,
+        record_bytes_downloaded: 0,
+        downloaded_gap_bytes: 0,
+        range_requests: 0,
+        coalesced_range_requests: 0,
         destinations: Vec::new(),
     };
     let mut directories = plan.directories.clone();
     directories.sort_by_key(|entry| entry.path.matches('/').count());
+    let mut restored_directories = Vec::with_capacity(directories.len());
     for entry in directories {
         let path = destination_path(&destination_root, &entry.path)?;
         if path.symlink_metadata().is_ok() {
@@ -330,10 +439,13 @@ pub async fn execute_restore(
             )));
         }
         fs::create_dir(&path).map_err(|e| Error::io(&path, e))?;
-        apply_metadata(&path, &entry.metadata)?;
+        make_directory_writable(&path, entry.metadata.mode)?;
+        restored_directories.push((path, entry));
         report.directories_created += 1;
     }
 
+    let mut xl_assemblies: BTreeMap<Uuid, XlAssembly> = BTreeMap::new();
+    let mut downloaded_contents = BTreeSet::new();
     for pack in &plan.packs {
         ensure_pack_available(catalog, storage, pack, options).await?;
         let scratch = tempfile::Builder::new()
@@ -343,52 +455,59 @@ pub async fn execute_restore(
         let selected: Vec<&RestoreFilePlan> = plan
             .files
             .iter()
-            .filter(|file| file.pack_id == pack.pack_id)
+            .filter(|file| {
+                file.pack_id == pack.pack_id
+                    || file
+                        .xl_parts
+                        .iter()
+                        .any(|part| part.location.pack_id == pack.pack_id)
+            })
             .collect();
-        let mut extracted: BTreeMap<Uuid, PathBuf> = BTreeMap::new();
-        let mut dictionaries: BTreeMap<Uuid, Vec<u8>> = BTreeMap::new();
+        let mut required = BTreeMap::new();
         for base in &pack.dictionary_records {
-            let range_path = scratch
-                .path()
-                .join(format!("dictionary-{}.record", base.record_id));
-            storage
-                .get_range(
-                    &pack.object,
-                    base.record_offset,
-                    base.record_length,
-                    &range_path,
-                )
-                .await?;
-            let mut local_base = base.clone();
-            local_base.record_offset = 0;
-            let plaintext_path = scratch
-                .path()
-                .join(format!("dictionary-{}.plain", base.record_id));
-            crate::pack::extract_record_range(&range_path, keys, &local_base, &plaintext_path)?;
-            dictionaries.insert(base.record_id, read_dictionary_tail(&plaintext_path)?);
-            report.bytes_downloaded = report.bytes_downloaded.saturating_add(base.record_length);
+            required.insert(base.record_id, base.clone());
         }
-        for file in selected {
+        for file in &selected {
+            let location = restore_location_for_pack(file, pack.pack_id)?;
             let record = pack
                 .records
                 .iter()
-                .find(|record| record.record_id == file.location.record_id)
+                .find(|record| record.record_id == location.record_id)
                 .ok_or_else(|| Error::Integrity("restore record missing from pack plan".into()))?;
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                extracted.entry(file.content_id)
-            {
-                let range_path = scratch.path().join(format!("{}.record", Uuid::new_v4()));
-                storage
-                    .get_range(
-                        &pack.object,
-                        file.location.record_offset,
-                        file.location.record_length,
-                        &range_path,
-                    )
-                    .await?;
+            required.insert(record.record_id, record.clone());
+        }
+        let dictionary_ids: BTreeSet<Uuid> = pack
+            .dictionary_records
+            .iter()
+            .map(|record| record.record_id)
+            .collect();
+        let batches = coalesce_records(
+            required.into_values().collect(),
+            options.coalesce_gap_bytes,
+            options.coalesce_max_bytes,
+        )?;
+        let mut extracted_records: BTreeMap<Uuid, PathBuf> = BTreeMap::new();
+        let mut extracted_contents: BTreeMap<Uuid, PathBuf> = BTreeMap::new();
+        let mut dictionaries: BTreeMap<Uuid, Vec<u8>> = BTreeMap::new();
+        for batch in batches {
+            let batch_length = batch.end.saturating_sub(batch.start);
+            let batch_path = scratch
+                .path()
+                .join(format!("batch-{}.record", Uuid::new_v4()));
+            storage
+                .get_range(&pack.object, batch.start, batch_length, &batch_path)
+                .await?;
+            report.range_requests += 1;
+            report.bytes_downloaded = report.bytes_downloaded.saturating_add(batch_length);
+            if batch.records.len() > 1 {
+                report.coalesced_range_requests += 1;
+            }
+            for record in batch.records {
+                let range_path = scratch.path().join(format!("{}.record", record.record_id));
+                write_record_slice(&batch_path, batch.start, &record, &range_path)?;
                 let mut local_record = record.clone();
                 local_record.record_offset = 0;
-                let plaintext_path = scratch.path().join(format!("{}.plain", Uuid::new_v4()));
+                let plaintext_path = scratch.path().join(format!("{}.plain", record.record_id));
                 if let Some(dictionary_id) = record.dictionary_record_id {
                     let dictionary = dictionaries.get(&dictionary_id).ok_or_else(|| {
                         Error::Integrity("restore dictionary dependency was not downloaded".into())
@@ -403,13 +522,49 @@ pub async fn execute_restore(
                 } else {
                     extract_record_range(&range_path, keys, &local_record, &plaintext_path)?;
                 }
-                entry.insert(plaintext_path);
-                report.bytes_downloaded = report
-                    .bytes_downloaded
-                    .saturating_add(file.location.record_length);
-                report.unique_contents_downloaded += 1;
+                report.record_bytes_downloaded = report
+                    .record_bytes_downloaded
+                    .saturating_add(record.record_length);
+                if dictionary_ids.contains(&record.record_id) {
+                    dictionaries.insert(record.record_id, read_dictionary_tail(&plaintext_path)?);
+                }
+                extracted_records.insert(record.record_id, plaintext_path);
             }
-            let plaintext = &extracted[&file.content_id];
+        }
+        report.downloaded_gap_bytes = report
+            .bytes_downloaded
+            .saturating_sub(report.record_bytes_downloaded);
+        for file in selected {
+            let location = restore_location_for_pack(file, pack.pack_id)?;
+            let record = pack
+                .records
+                .iter()
+                .find(|record| record.record_id == location.record_id)
+                .ok_or_else(|| Error::Integrity("restore record missing from pack plan".into()))?;
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                extracted_contents.entry(file.content_id)
+            {
+                entry.insert(extracted_records[&record.record_id].clone());
+                if downloaded_contents.insert(file.content_id) {
+                    report.unique_contents_downloaded += 1;
+                }
+            }
+            let plaintext = &extracted_contents[&file.content_id];
+            if !file.xl_parts.is_empty() {
+                let part = file
+                    .xl_parts
+                    .iter()
+                    .find(|part| part.location.record_id == location.record_id)
+                    .ok_or_else(|| Error::Integrity("XL part location is missing".into()))?;
+                append_xl_part(
+                    &mut xl_assemblies,
+                    file,
+                    part,
+                    plaintext,
+                    &options.scratch_directory,
+                )?;
+                continue;
+            }
             let destination = destination_path(&destination_root, &file.entry.path)?;
             copy_verified(plaintext, &destination, record)?;
             apply_metadata(&destination, &file.entry.metadata)?;
@@ -417,6 +572,33 @@ pub async fn execute_restore(
             report.destinations.push(destination);
         }
         report.packs_downloaded_from += 1;
+    }
+
+    for file in plan.files.iter().filter(|file| !file.xl_parts.is_empty()) {
+        let assembly = xl_assemblies.get(&file.content_id).ok_or_else(|| {
+            Error::NotArchived(format!(
+                "XL content {} has no assembled parts",
+                file.content_id
+            ))
+        })?;
+        if assembly.completed_parts.len() != assembly.part_count as usize {
+            return Err(Error::NotArchived(format!(
+                "XL content {} has {} of {} parts",
+                file.content_id,
+                assembly.completed_parts.len(),
+                assembly.part_count
+            )));
+        }
+        let content = catalog.get_content(file.content_id)?;
+        let record = whole_file_record(&content);
+        let destination = destination_path(&destination_root, &file.entry.path)?;
+        copy_verified(&assembly.path, &destination, &record)?;
+        apply_metadata(&destination, &file.entry.metadata)?;
+        report.files_restored += 1;
+        report.destinations.push(destination);
+    }
+    for assembly in xl_assemblies.values() {
+        let _ = fs::remove_file(&assembly.path);
     }
 
     for entry in &plan.symlinks {
@@ -435,6 +617,9 @@ pub async fn execute_restore(
         report.symlinks_created += 1;
         report.destinations.push(destination);
     }
+    for (path, entry) in restored_directories.into_iter().rev() {
+        apply_metadata(&path, &entry.metadata)?;
+    }
     Ok(report)
 }
 
@@ -452,7 +637,7 @@ pub async fn prefetch_restores(
     Ok(count)
 }
 
-async fn ensure_pack_available(
+pub(crate) async fn ensure_pack_available(
     catalog: &Catalog,
     storage: &dyn ObjectStorage,
     pack: &RestorePackPlan,
@@ -519,6 +704,214 @@ async fn ensure_pack_available(
     }
 }
 
+fn restore_location_for_pack(file: &RestoreFilePlan, pack_id: Uuid) -> Result<RecordLocation> {
+    if file.xl_parts.is_empty() && file.pack_id == pack_id {
+        return Ok(file.location.clone());
+    }
+    file.xl_parts
+        .iter()
+        .find(|part| part.location.pack_id == pack_id)
+        .map(|part| part.location.clone())
+        .ok_or_else(|| Error::Integrity("restore file has no part in the current pack".into()))
+}
+
+fn append_xl_part(
+    assemblies: &mut BTreeMap<Uuid, XlAssembly>,
+    file: &RestoreFilePlan,
+    part: &XlRestorePart,
+    plaintext: &Path,
+    scratch: &Path,
+) -> Result<()> {
+    if assemblies
+        .get(&file.content_id)
+        .is_some_and(|assembly| assembly.completed_parts.contains(&part.part_index))
+    {
+        return Ok(());
+    }
+    let whole_file_sha256 = file
+        .entry
+        .plaintext_sha256
+        .ok_or_else(|| Error::Integrity("XL namespace entry has no whole-file hash".into()))?;
+    let whole_file_size = file
+        .entry
+        .original_size
+        .ok_or_else(|| Error::Integrity("XL namespace entry has no whole-file size".into()))?;
+    let assembly = if let Some(assembly) = assemblies.get(&file.content_id) {
+        assembly
+    } else {
+        let path = scratch.join(format!(
+            "xl-assembly-{}-{}.part",
+            file.content_id,
+            Uuid::new_v4()
+        ));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| Error::io(&path, e))?;
+        assemblies.insert(
+            file.content_id,
+            XlAssembly {
+                path,
+                whole_file_sha256,
+                whole_file_size,
+                part_count: part.part_count,
+                completed_parts: BTreeSet::new(),
+            },
+        );
+        &assemblies[&file.content_id]
+    };
+    if assembly.whole_file_sha256 != whole_file_sha256
+        || assembly.whole_file_size != whole_file_size
+        || assembly.part_count != part.part_count
+        || part
+            .part_offset
+            .checked_add(part.part_length)
+            .is_none_or(|end| end > whole_file_size)
+    {
+        return Err(Error::Integrity(
+            "XL part is outside the whole-file layout".into(),
+        ));
+    }
+    let mut input = fs::File::open(plaintext).map_err(|e| Error::io(plaintext, e))?;
+    let (digest, size) =
+        crate::crypto::hash_reader(&mut input).map_err(|e| Error::io(plaintext, e))?;
+    if digest != part.part_sha256 || size != part.part_length {
+        return Err(Error::Integrity(
+            "XL part plaintext identity mismatch".into(),
+        ));
+    }
+    input
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| Error::io(plaintext, e))?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .open(&assembly.path)
+        .map_err(|e| Error::io(&assembly.path, e))?;
+    output
+        .seek(SeekFrom::Start(part.part_offset))
+        .map_err(|e| Error::io(&assembly.path, e))?;
+    let copied = std::io::copy(&mut input.take(part.part_length), &mut output)
+        .map_err(|e| Error::io(&assembly.path, e))?;
+    output
+        .sync_all()
+        .map_err(|e| Error::io(&assembly.path, e))?;
+    if copied != part.part_length {
+        return Err(Error::Integrity("XL assembled part length mismatch".into()));
+    }
+    assemblies
+        .get_mut(&file.content_id)
+        .expect("assembly exists")
+        .completed_parts
+        .insert(part.part_index);
+    Ok(())
+}
+
+fn whole_file_record(content: &crate::catalog::ContentRecord) -> PackRecord {
+    PackRecord {
+        record_id: Uuid::nil(),
+        content_id: content.content_id,
+        plaintext_sha256: content.plaintext_sha256,
+        original_size: content.original_size,
+        compressed_size: content.original_size,
+        record_offset: 0,
+        record_length: content.original_size,
+        compression_algorithm: CompressionAlgorithm::None,
+        encryption_algorithm: EncryptionAlgorithm::XChaCha20Poly1305,
+        key_reference: String::new(),
+        dictionary_record_id: None,
+    }
+}
+
+struct XlAssembly {
+    path: PathBuf,
+    whole_file_sha256: [u8; 32],
+    whole_file_size: u64,
+    part_count: u32,
+    completed_parts: BTreeSet<u32>,
+}
+
+struct RecordBatch {
+    start: u64,
+    end: u64,
+    records: Vec<PackRecord>,
+}
+
+fn coalesce_records(
+    mut records: Vec<PackRecord>,
+    maximum_gap: u64,
+    maximum_batch_bytes: u64,
+) -> Result<Vec<RecordBatch>> {
+    records.sort_by_key(|record| record.record_offset);
+    let mut batches: Vec<RecordBatch> = Vec::new();
+    for record in records {
+        let record_end = record
+            .record_offset
+            .checked_add(record.record_length)
+            .ok_or_else(|| Error::Integrity("restore record range overflow".into()))?;
+        let merged = batches.last_mut().is_some_and(|batch| {
+            let gap = record.record_offset.saturating_sub(batch.end);
+            let merged_end = batch.end.max(record_end);
+            maximum_batch_bytes > 0
+                && gap <= maximum_gap
+                && merged_end.saturating_sub(batch.start) <= maximum_batch_bytes
+        });
+        if merged {
+            let batch = batches.last_mut().expect("merged batch exists");
+            batch.end = batch.end.max(record_end);
+            batch.records.push(record);
+        } else {
+            batches.push(RecordBatch {
+                start: record.record_offset,
+                end: record_end,
+                records: vec![record],
+            });
+        }
+    }
+    Ok(batches)
+}
+
+fn write_record_slice(
+    batch_path: &Path,
+    batch_start: u64,
+    record: &PackRecord,
+    destination: &Path,
+) -> Result<()> {
+    let relative = record
+        .record_offset
+        .checked_sub(batch_start)
+        .ok_or_else(|| Error::Integrity("record precedes its download batch".into()))?;
+    let batch_size = fs::metadata(batch_path)
+        .map_err(|e| Error::io(batch_path, e))?
+        .len();
+    if relative
+        .checked_add(record.record_length)
+        .is_none_or(|end| end > batch_size)
+    {
+        return Err(Error::Integrity(
+            "complete record is not contained in its download batch".into(),
+        ));
+    }
+    let mut input = fs::File::open(batch_path).map_err(|e| Error::io(batch_path, e))?;
+    input
+        .seek(SeekFrom::Start(relative))
+        .map_err(|e| Error::io(batch_path, e))?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|e| Error::io(destination, e))?;
+    let copied = std::io::copy(&mut input.take(record.record_length), &mut output)
+        .map_err(|e| Error::io(destination, e))?;
+    output.sync_all().map_err(|e| Error::io(destination, e))?;
+    if copied != record.record_length {
+        return Err(Error::Integrity(
+            "downloaded record slice length mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_destination_root(destination: &Path) -> Result<PathBuf> {
     if let Ok(metadata) = fs::symlink_metadata(destination) {
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -535,7 +928,11 @@ fn prepare_destination_root(destination: &Path) -> Result<PathBuf> {
 }
 
 fn destination_path(root: &Path, logical: &str) -> Result<PathBuf> {
-    let components = crate::catalog::validate_logical_path(logical)?;
+    let decoded = crate::path_encoding::decode_logical_path(logical)?;
+    let components: Vec<_> = decoded
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect();
     let mut current = root.to_path_buf();
     for component in components.iter().take(components.len().saturating_sub(1)) {
         current.push(component);
@@ -553,7 +950,7 @@ fn destination_path(root: &Path, logical: &str) -> Result<PathBuf> {
             Err(error) => return Err(Error::io(&current, error)),
         }
     }
-    let destination = root.join(components.join("/"));
+    let destination = root.join(&decoded);
     if fs::symlink_metadata(&destination).is_ok() {
         return Err(Error::UnsafeOperation(format!(
             "refusing to overwrite existing restore path {}",
@@ -584,6 +981,18 @@ fn copy_verified(source: &Path, destination: &Path, record: &PackRecord) -> Resu
         let _ = fs::remove_file(destination);
         return Err(Error::Integrity("restored file hash mismatch".into()));
     }
+    Ok(())
+}
+
+fn make_directory_writable(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o7777) | 0o700))
+            .map_err(|e| Error::io(path, e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     Ok(())
 }
 

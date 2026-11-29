@@ -1,9 +1,9 @@
-use glacierpack::backup::backup_path;
-use glacierpack::catalog::{Catalog, PackState, SnapshotStatus};
-use glacierpack::config::Config;
-use glacierpack::keys::Keyring;
-use glacierpack::recovery::{import_remote_catalog, load_latest_catalog, rebuild_from_capsules};
-use glacierpack::storage::{LocalStorage, ObjectStorage, op};
+use glacierfs::backup::backup_path;
+use glacierfs::catalog::{Catalog, PackState, SnapshotStatus};
+use glacierfs::config::Config;
+use glacierfs::keys::Keyring;
+use glacierfs::recovery::{import_remote_catalog, load_latest_catalog, rebuild_from_capsules};
+use glacierfs::storage::{LocalStorage, ObjectStorage, op};
 use std::fs;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -55,7 +55,7 @@ async fn backup_deduplicates_and_modification_does_not_rewrite_packs() {
     let old_packs = catalog.list_packs().unwrap();
     let old_bytes = storage
         .get_bytes(
-            &glacierpack::storage::ObjectRef::new(&old_packs[0].bucket, &old_packs[0].object_key),
+            &glacierfs::storage::ObjectRef::new(&old_packs[0].bucket, &old_packs[0].object_key),
             4 * 1024 * 1024,
         )
         .await
@@ -73,7 +73,7 @@ async fn backup_deduplicates_and_modification_does_not_rewrite_packs() {
     assert!(second.new_packs >= 1);
     let after = storage
         .get_bytes(
-            &glacierpack::storage::ObjectRef::new(&old_packs[0].bucket, &old_packs[0].object_key),
+            &glacierfs::storage::ObjectRef::new(&old_packs[0].bucket, &old_packs[0].object_key),
             4 * 1024 * 1024,
         )
         .await
@@ -166,26 +166,22 @@ async fn restore_executes_whole_record_ranges_and_verified_aliases() {
     let backup = backup_path(&catalog, &keys, &storage, &config, dataset, &source)
         .await
         .unwrap();
-    let plan = glacierpack::restore::plan_restore(
-        &catalog,
-        &storage,
-        backup.snapshot_id,
-        Some("documents"),
-    )
-    .await
-    .unwrap();
+    let plan =
+        glacierfs::restore::plan_restore(&catalog, &storage, backup.snapshot_id, Some("documents"))
+            .await
+            .unwrap();
     assert_eq!(plan.logical_files, 2);
     assert_eq!(plan.unique_contents, 1);
     assert_eq!(plan.unique_packs, 1);
     assert_eq!(plan.new_restore_requests, 1);
 
-    let mut options = glacierpack::restore::RestoreOptions::from_config(
+    let mut options = glacierfs::restore::RestoreOptions::from_config(
         &config.restore,
         config.encryption.scratch_directory.clone(),
     )
     .unwrap();
-    options.cold_read_policy = glacierpack::config::ColdReadPolicy::FailFast;
-    let fail_fast = glacierpack::restore::execute_restore(
+    options.cold_read_policy = glacierfs::config::ColdReadPolicy::FailFast;
+    let fail_fast = glacierfs::restore::execute_restore(
         &catalog,
         &storage,
         &keys,
@@ -196,11 +192,11 @@ async fn restore_executes_whole_record_ranges_and_verified_aliases() {
     .await;
     assert!(matches!(
         fail_fast,
-        Err(glacierpack::Error::RestorePending(_))
+        Err(glacierfs::Error::RestorePending(_))
     ));
 
-    options.cold_read_policy = glacierpack::config::ColdReadPolicy::Wait;
-    let restored = glacierpack::restore::execute_restore(
+    options.cold_read_policy = glacierfs::config::ColdReadPolicy::Wait;
+    let restored = glacierfs::restore::execute_restore(
         &catalog,
         &storage,
         &keys,
@@ -236,7 +232,7 @@ async fn restore_never_overwrites_an_existing_file() {
     let backup = backup_path(&catalog, &keys, &storage, &config, dataset, &source)
         .await
         .unwrap();
-    let plan = glacierpack::restore::plan_restore(
+    let plan = glacierfs::restore::plan_restore(
         &catalog,
         &storage,
         backup.snapshot_id,
@@ -247,13 +243,13 @@ async fn restore_never_overwrites_an_existing_file() {
     let destination = root.path().join("restored");
     fs::create_dir_all(&destination).unwrap();
     fs::write(destination.join("report.txt"), b"user data").unwrap();
-    let options = glacierpack::restore::RestoreOptions::from_config(
+    let options = glacierfs::restore::RestoreOptions::from_config(
         &config.restore,
         config.encryption.scratch_directory.clone(),
     )
     .unwrap();
     assert!(
-        glacierpack::restore::execute_restore(
+        glacierfs::restore::execute_restore(
             &catalog,
             &storage,
             &keys,
@@ -281,19 +277,19 @@ async fn pack_audit_maps_missing_pack_damage_to_logical_files() {
     backup_path(&catalog, &keys, &storage, &config, dataset, &source)
         .await
         .unwrap();
-    let healthy = glacierpack::recovery::audit_packs(&catalog, &storage, &keys)
+    let healthy = glacierfs::recovery::audit_packs(&catalog, &storage, &keys)
         .await
         .unwrap();
     assert_eq!(healthy.healthy_packs, 1);
     let pack = catalog.list_packs().unwrap().remove(0);
     storage
         .delete(
-            &glacierpack::storage::ObjectRef::new(&pack.bucket, &pack.object_key),
+            &glacierfs::storage::ObjectRef::new(&pack.bucket, &pack.object_key),
             None,
         )
         .await
         .unwrap();
-    let audit = glacierpack::recovery::audit_packs(&catalog, &storage, &keys)
+    let audit = glacierfs::recovery::audit_packs(&catalog, &storage, &keys)
         .await
         .unwrap();
     assert_eq!(audit.unrecoverable_packs, 1);
@@ -305,7 +301,7 @@ async fn pack_audit_maps_missing_pack_damage_to_logical_files() {
 async fn verified_mirror_is_used_when_the_primary_pack_is_missing() {
     let root = TempDir::new().unwrap();
     let (mut config, keys, catalog, storage) = setup(&root);
-    config.vault.protection_mode = glacierpack::model::ProtectionMode::Mirror;
+    config.vault.protection_mode = glacierfs::model::ProtectionMode::Mirror;
     config.buckets.mirror_archive = Some("mirror".into());
     let source = root.path().join("source");
     fs::create_dir_all(&source).unwrap();
@@ -319,19 +315,19 @@ async fn verified_mirror_is_used_when_the_primary_pack_is_missing() {
     assert_eq!(catalog.list_replicas(pack.pack_id).unwrap().len(), 1);
     storage
         .delete(
-            &glacierpack::storage::ObjectRef::new(&pack.bucket, &pack.object_key),
+            &glacierfs::storage::ObjectRef::new(&pack.bucket, &pack.object_key),
             None,
         )
         .await
         .unwrap();
-    let audit = glacierpack::recovery::audit_packs(&catalog, &storage, &keys)
+    let audit = glacierfs::recovery::audit_packs(&catalog, &storage, &keys)
         .await
         .unwrap();
     assert_eq!(audit.unrecoverable_packs, 0);
     assert_eq!(audit.degraded_packs, 1);
     assert!(audit.packs[0].recoverable_from_replica);
 
-    let plan = glacierpack::restore::plan_restore(
+    let plan = glacierfs::restore::plan_restore(
         &catalog,
         &storage,
         backup.snapshot_id,
@@ -340,12 +336,12 @@ async fn verified_mirror_is_used_when_the_primary_pack_is_missing() {
     .await
     .unwrap();
     assert!(plan.packs[0].selected_replica_id.is_some());
-    let options = glacierpack::restore::RestoreOptions::from_config(
+    let options = glacierfs::restore::RestoreOptions::from_config(
         &config.restore,
         config.encryption.scratch_directory.clone(),
     )
     .unwrap();
-    glacierpack::restore::execute_restore(
+    glacierfs::restore::execute_restore(
         &catalog,
         &storage,
         &keys,
@@ -384,7 +380,7 @@ async fn stale_catalog_writer_cannot_overwrite_a_newer_generation() {
     backup_path(&catalog, &keys, &storage, &config, dataset, &source)
         .await
         .unwrap();
-    let stale = glacierpack::recovery::catalog_root_etag(
+    let stale = glacierfs::recovery::catalog_root_etag(
         &storage,
         &config.buckets.catalog,
         &config.buckets.catalog_prefix,
@@ -396,9 +392,9 @@ async fn stale_catalog_writer_cannot_overwrite_a_newer_generation() {
         .await
         .unwrap();
     let prepared = catalog
-        .prepare_snapshot(&glacierpack::catalog::SnapshotSpec::new(dataset), &[])
+        .prepare_snapshot(&glacierfs::catalog::SnapshotSpec::new(dataset), &[])
         .unwrap();
-    let error = glacierpack::recovery::publish_catalog(
+    let error = glacierfs::recovery::publish_catalog(
         &catalog,
         &keys,
         &storage,
@@ -427,6 +423,50 @@ async fn stale_catalog_writer_cannot_overwrite_a_newer_generation() {
 }
 
 #[tokio::test]
+async fn catalog_generations_reference_immutable_snapshot_history() {
+    let root = TempDir::new().unwrap();
+    let (config, keys, catalog, storage) = setup(&root);
+    let source = root.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    let dataset = catalog.create_dataset("docs", None, None).unwrap();
+    fs::write(source.join("file.txt"), b"first").unwrap();
+    backup_path(&catalog, &keys, &storage, &config, dataset, &source)
+        .await
+        .unwrap();
+    fs::write(source.join("file.txt"), b"second").unwrap();
+    backup_path(&catalog, &keys, &storage, &config, dataset, &source)
+        .await
+        .unwrap();
+    let (_, pointer) = load_latest_catalog(
+        &storage,
+        &keys,
+        &config.buckets.catalog,
+        &config.buckets.catalog_prefix,
+    )
+    .await
+    .unwrap();
+    let bytes = storage
+        .get_bytes(&pointer.object, 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    let compact = glacierfs::recovery::open_remote_catalog(&bytes, &keys).unwrap();
+    assert!(compact.manifests.is_empty());
+    assert_eq!(compact.snapshot_references.len(), 2);
+    let (hydrated, _) = load_latest_catalog(
+        &storage,
+        &keys,
+        &config.buckets.catalog,
+        &config.buckets.catalog_prefix,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hydrated.manifests.len(), 2);
+    let recovered = Catalog::in_memory(config.vault.id, &[111; 32]).unwrap();
+    let report = import_remote_catalog(&recovered, &hydrated, &pointer).unwrap();
+    assert_eq!(report.snapshots_recovered, 2);
+}
+
+#[tokio::test]
 async fn metadata_failure_never_marks_snapshot_complete() {
     let root = TempDir::new().unwrap();
     let (config, keys, catalog, storage) = setup(&root);
@@ -441,4 +481,29 @@ async fn metadata_failure_never_marks_snapshot_complete() {
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].status, SnapshotStatus::Prepared);
     assert!(catalog.list_packs().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn exporting_a_complete_snapshot_preserves_its_commit_timestamp() {
+    let root = TempDir::new().unwrap();
+    let (config, keys, catalog, storage) = setup(&root);
+    let source = root.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file.txt"), b"important".repeat(100)).unwrap();
+    let dataset = catalog.create_dataset("docs", None, None).unwrap();
+    let report = backup_path(&catalog, &keys, &storage, &config, dataset, &source)
+        .await
+        .unwrap();
+    let original = catalog.get_snapshot(report.snapshot_id).unwrap();
+    let committed_unix = original.committed_unix.unwrap();
+
+    let exported =
+        glacierfs::recovery::export_catalog(&catalog, Uuid::new_v4(), report.snapshot_id).unwrap();
+    let manifest = exported
+        .manifests
+        .iter()
+        .find(|manifest| manifest.snapshot.snapshot_id == report.snapshot_id)
+        .unwrap();
+    assert_eq!(manifest.snapshot.committed_unix, Some(committed_unix));
+    assert_eq!(manifest.snapshot.created_unix, original.created_unix);
 }

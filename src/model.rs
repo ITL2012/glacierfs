@@ -96,12 +96,14 @@ pub struct FileMetadata {
     pub modified_unix: i64,
     pub modified_nanos: u32,
     pub created_unix: Option<i64>,
+    #[serde(default, with = "crate::path_encoding::pathbuf_option_serde")]
     pub symlink_target: Option<PathBuf>,
     pub extended_attributes: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogicalFile {
+    #[serde(with = "crate::path_encoding::pathbuf_serde")]
     pub path: PathBuf,
     pub metadata: FileMetadata,
     pub plaintext_sha256: [u8; 32],
@@ -126,9 +128,24 @@ pub enum Durability {
     ArchivedAndVerified,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StageTimestamps {
+    pub scan_completed_unix: Option<i64>,
+    pub packs_verified_unix: Option<i64>,
+    pub catalog_published_unix: Option<i64>,
+}
+
+fn default_archived_durability() -> Durability {
+    Durability::ArchivedAndVerified
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupReport {
     pub snapshot_id: Uuid,
+    #[serde(default = "default_archived_durability")]
+    pub durability: Durability,
+    #[serde(default)]
+    pub stage_timestamps: StageTimestamps,
     pub original_total_bytes: u64,
     pub logical_files: u64,
     pub unique_contents: u64,
@@ -143,4 +160,10 @@ pub struct BackupReport {
     pub skipped_files: u64,
     pub skipped_bytes: u64,
     pub dictionary_compressed_files: u64,
+    #[serde(default)]
+    pub shared_compression_files: u64,
+    #[serde(default)]
+    pub scan_reused_files: u64,
+    #[serde(default)]
+    pub xl_files_split: u64,
 }

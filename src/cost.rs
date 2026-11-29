@@ -261,14 +261,26 @@ pub struct CostLine {
     pub assumption: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutMeasurement {
+    #[default]
+    Estimated,
+    ExactPacketPlan,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackLayout {
+    #[serde(default)]
+    pub measurement: LayoutMeasurement,
     pub target_pack_size: u64,
     pub pack_count: u64,
     pub pack_sizes: Vec<u64>,
     pub largest_pack_bytes: u64,
     pub largest_pack_files: u64,
     pub average_pack_bytes: f64,
+    #[serde(default)]
+    pub average_record_bytes: Option<f64>,
     pub archived_payload_bytes: u64,
 }
 
@@ -340,6 +352,7 @@ pub fn simulate_pack_layout_ordered(
     let archived_payload_bytes = pack_sizes.iter().sum();
     let pack_count = pack_sizes.len() as u64;
     Ok(PackLayout {
+        measurement: LayoutMeasurement::Estimated,
         target_pack_size: target,
         pack_count,
         largest_pack_bytes: pack_sizes.iter().copied().max().unwrap_or(0),
@@ -349,6 +362,7 @@ pub fn simulate_pack_layout_ordered(
         } else {
             archived_payload_bytes as f64 / pack_count as f64
         },
+        average_record_bytes: None,
         pack_sizes,
         archived_payload_bytes,
     })
@@ -423,6 +437,68 @@ pub fn simulate_candidate(
     pricing: &RegionalPricing,
     options: &CostOptions,
 ) -> Result<PackSimulation> {
+    let layout = simulate_pack_layout_ordered(profile, target, options.similarity_policy)?;
+    simulate_candidate_with_layout(profile, &layout, pricing, options)
+}
+
+pub fn simulate_exact_packet_plan(
+    profile: &WorkloadProfile,
+    plan: &crate::planner::PacketPlanReport,
+    pricing: &RegionalPricing,
+    options: &CostOptions,
+) -> Result<PackSimulation> {
+    if plan.accuracy != crate::planner::PlanAccuracy::ExactTemporaryBuild {
+        return Err(Error::Configuration(
+            "exact cost simulation requires packet-plan --exact output".into(),
+        ));
+    }
+    if plan.pack_count != plan.packs.len() as u64
+        || plan.physical_pack_bytes
+            != plan
+                .packs
+                .iter()
+                .map(|pack| pack.total_pack_bytes)
+                .sum::<u64>()
+        || profile.unique_file_count != plan.unique_contents
+    {
+        return Err(Error::Integrity(
+            "exact packet plan and workload profile are inconsistent".into(),
+        ));
+    }
+    let average_pack_bytes = if plan.pack_count == 0 {
+        0.0
+    } else {
+        plan.physical_pack_bytes as f64 / plan.pack_count as f64
+    };
+    let average_record_bytes = if plan.unique_contents == 0 {
+        None
+    } else {
+        Some(plan.encrypted_record_bytes as f64 / plan.unique_contents as f64)
+    };
+    let layout = PackLayout {
+        measurement: LayoutMeasurement::ExactPacketPlan,
+        target_pack_size: plan.target_pack_size,
+        pack_count: plan.pack_count,
+        pack_sizes: plan
+            .packs
+            .iter()
+            .map(|pack| pack.total_pack_bytes)
+            .collect(),
+        largest_pack_bytes: plan.largest_pack_bytes,
+        largest_pack_files: plan.largest_pack_file_count,
+        average_pack_bytes,
+        average_record_bytes,
+        archived_payload_bytes: plan.physical_pack_bytes,
+    };
+    simulate_candidate_with_layout(profile, &layout, pricing, options)
+}
+
+fn simulate_candidate_with_layout(
+    profile: &WorkloadProfile,
+    layout: &PackLayout,
+    pricing: &RegionalPricing,
+    options: &CostOptions,
+) -> Result<PackSimulation> {
     pricing.validate()?;
     if !options.backups_per_month.is_finite()
         || options.backups_per_month <= 0.0
@@ -438,7 +514,6 @@ pub fn simulate_candidate(
             "invalid cost workload or fraction".into(),
         ));
     }
-    let layout = simulate_pack_layout_ordered(profile, target, options.similarity_policy)?;
     let class = pricing.class(options.storage_class);
     let tier = if options.storage_class == StorageClass::GlacierInstantRetrieval {
         RestoreTier::Standard
@@ -456,7 +531,7 @@ pub fn simulate_candidate(
     let objects = layout.pack_count as f64;
     let cold_restore_misses = 1.0 - options.restore.expected_cache_hit_rate;
     let average_pack = layout.average_pack_bytes;
-    let directory_packs = average_directory_packs(profile, &layout);
+    let directory_packs = average_directory_packs(profile, layout);
     let file_requests = options.restore.individual_file_restores_per_month * cold_restore_misses;
     let directory_requests =
         options.restore.directory_restores_per_month * cold_restore_misses * directory_packs;
@@ -474,11 +549,13 @@ pub fn simulate_candidate(
         * options.restore.fraction_of_packs_restored
         * layout.archived_payload_bytes as f64;
     let retrieval_bytes = file_retrieval + directory_retrieval + whole_retrieval;
-    let average_file = if profile.unique_file_count == 0 {
-        0.0
-    } else {
-        profile.unique_bytes as f64 / profile.unique_file_count as f64
-    };
+    let average_file = layout.average_record_bytes.unwrap_or_else(|| {
+        if profile.unique_file_count == 0 {
+            0.0
+        } else {
+            profile.unique_bytes as f64 / profile.unique_file_count as f64
+        }
+    });
     let average_directory_bytes = average_directory_bytes(profile);
     let download_bytes = file_requests * average_file
         + options.restore.directory_restores_per_month
@@ -602,10 +679,10 @@ pub fn simulate_candidate(
         "one hot read attempt per file/directory workload and hot population after cold misses",
     ));
 
-    let monthly_new_packs = if target == 0 {
+    let monthly_new_packs = if layout.target_pack_size == 0 {
         0.0
     } else {
-        replaced_bytes / target as f64
+        replaced_bytes / layout.target_pack_size as f64
     };
     let monthly_archive_parts = replaced_bytes / options.multipart_part_size as f64 * replicas;
     lines.push(line(
@@ -669,7 +746,7 @@ pub fn simulate_candidate(
         unknown_components.push("initial-backup".into());
     }
     Ok(PackSimulation {
-        layout,
+        layout: layout.clone(),
         initial_backup_cost,
         expected_monthly_cost,
         expected_annual_cost,

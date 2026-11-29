@@ -82,6 +82,8 @@ pub struct CompactionReport {
     pub new_pack_ids: Vec<Uuid>,
     pub records_evacuated: u64,
     pub bytes_evacuated: u64,
+    pub replacement_bytes: u64,
+    pub measured_first_year_net_savings: Option<f64>,
     pub state: String,
     pub original_pack_deleted: bool,
 }
@@ -189,6 +191,9 @@ fn assess_pack(
     let minimum_days = pack.storage_class.minimum_storage_days();
     let early = age_seconds < i64::from(minimum_days) * 86_400;
     let mut reasons = Vec::new();
+    if catalog.xl_manifest(pack_id)?.is_some() {
+        reasons.push("XL part packs require whole-series compaction".into());
+    }
     if live_records.is_empty() {
         reasons.push("no live records: use ordinary reachability GC instead".into());
     }
@@ -454,6 +459,31 @@ pub async fn execute_compaction(
     config: &Config,
     job_id: Uuid,
 ) -> Result<CompactionReport> {
+    execute_compaction_with_review(
+        catalog,
+        keys,
+        storage,
+        config,
+        job_id,
+        None,
+        &CompactionPolicy {
+            allow_early_deletion: true,
+            require_positive_first_year_savings: false,
+            ..CompactionPolicy::default()
+        },
+    )
+    .await
+}
+
+pub async fn execute_compaction_with_review(
+    catalog: &Catalog,
+    keys: &Keyring,
+    storage: &dyn ObjectStorage,
+    config: &Config,
+    job_id: Uuid,
+    pricing: Option<&RegionalPricing>,
+    policy: &CompactionPolicy,
+) -> Result<CompactionReport> {
     let mut job = load_compaction_job(catalog, job_id)?;
     if job.state == "published" {
         return compaction_report(catalog, job);
@@ -467,7 +497,8 @@ pub async fn execute_compaction(
         job.state = "evacuated".into();
     }
     if job.state == "evacuated" {
-        commit_local_moves(catalog, &job)?;
+        let review = review_replacement(catalog, config, pricing, policy, &job)?;
+        commit_local_moves(catalog, &job, &review)?;
         job.state = "local-committed".into();
     }
     let expected = crate::recovery::catalog_root_etag(
@@ -620,6 +651,7 @@ async fn evacuate_records(
                 plaintext_sha256: record.plaintext_sha256,
                 original_size: record.original_size,
                 metadata,
+                xl_part: None,
             });
         }
         let pack_path = scratch
@@ -701,9 +733,22 @@ async fn upload_replacement(
     let object = crate::storage::ObjectRef::new(
         &config.buckets.archive,
         format!(
-            "{}/compaction/{}.gpk",
+            "{}/compaction/{}.gcp",
             config.buckets.archive_prefix, built.index.pack_id
         ),
+    );
+    let capsule_id = Uuid::new_v4();
+    let multipart_plan = crate::storage::plan_upload(
+        built.file_size,
+        config.network.multipart_threshold,
+        config.network.multipart_part_size,
+    )?;
+    let multipart_manifest = crate::storage::MultipartManifest::new(
+        built.file_size,
+        &multipart_plan,
+        built.full_pack_checksum,
+        capsule_id,
+        job.target_snapshot_id,
     );
     let options = crate::storage::PutOptions::immutable(
         old_pack.storage_class,
@@ -716,7 +761,8 @@ async fn upload_replacement(
     .with_multipart(
         config.network.multipart_threshold,
         config.network.multipart_part_size,
-    );
+    )
+    .with_multipart_manifest(multipart_manifest);
     storage.put_file(&object, &built.path, &options).await?;
     let head = storage.head(&object).await?;
     if head.size != built.file_size {
@@ -744,7 +790,6 @@ async fn upload_replacement(
             verified: true,
         });
     }
-    let capsule_id = Uuid::new_v4();
     let capsule_object = crate::storage::ObjectRef::new(
         &config.buckets.catalog,
         format!(
@@ -935,7 +980,79 @@ fn encryption_db_name(algorithm: crate::model::EncryptionAlgorithm) -> &'static 
     }
 }
 
-fn commit_local_moves(catalog: &Catalog, job: &CompactionJob) -> Result<()> {
+struct MeasuredReview {
+    replacement_bytes: u64,
+    savings: Option<f64>,
+}
+
+fn review_replacement(
+    catalog: &Catalog,
+    config: &Config,
+    pricing: Option<&RegionalPricing>,
+    policy: &CompactionPolicy,
+    job: &CompactionJob,
+) -> Result<MeasuredReview> {
+    let old_pack = catalog.get_pack(job.old_pack_id)?;
+    let replacement_bytes: i64 = catalog.connection().query_row(
+        "SELECT COALESCE(SUM(pack_file_size), 0) FROM packs WHERE pack_id IN \
+         (SELECT pack_id FROM compaction_new_packs WHERE job_id = ?1)",
+        params![job.job_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if replacement_bytes <= 0 {
+        return Err(Error::Integrity(
+            "compaction has no measured replacement bytes".into(),
+        ));
+    }
+    let age = now_unix().saturating_sub(old_pack.created_unix).max(0);
+    if age < i64::from(old_pack.storage_class.minimum_storage_days()) * 86_400
+        && !policy.allow_early_deletion
+    {
+        return Err(Error::UnsafeOperation(
+            "Glacier minimum storage duration has not elapsed".into(),
+        ));
+    }
+    let savings = match pricing {
+        Some(pricing) => estimate_first_year_savings(
+            config,
+            Some(pricing),
+            &old_pack,
+            old_pack.pack_file_size.unwrap_or(0),
+            replacement_bytes as u64,
+            age,
+        )?,
+        None => None,
+    };
+    catalog.connection().execute(
+        "UPDATE compaction_jobs SET replacement_bytes = ?2, measured_first_year_net_savings = COALESCE(?3, measured_first_year_net_savings), updated_unix = ?4 WHERE job_id = ?1",
+        params![job.job_id.to_string(), replacement_bytes, savings, now_unix()],
+    )?;
+    if policy.require_positive_first_year_savings {
+        match savings {
+            None => {
+                return Err(Error::PriceUnknown(
+                    "measured compaction savings require complete regional pricing".into(),
+                ));
+            }
+            Some(value) if value <= 0.0 => {
+                return Err(Error::UnsafeOperation(format!(
+                    "measured first-year compaction savings are not positive: {value}"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(MeasuredReview {
+        replacement_bytes: replacement_bytes as u64,
+        savings,
+    })
+}
+
+fn commit_local_moves(
+    catalog: &Catalog,
+    job: &CompactionJob,
+    review: &MeasuredReview,
+) -> Result<()> {
     let connection = catalog.connection();
     connection.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| {
@@ -1013,8 +1130,9 @@ fn commit_local_moves(catalog: &Catalog, job: &CompactionJob) -> Result<()> {
             params![now_unix(), job.job_id.to_string()],
         )?;
         connection.execute(
-            "UPDATE compaction_jobs SET state = 'local-committed', updated_unix = ?2 WHERE job_id = ?1",
-            params![job.job_id.to_string(), now_unix()],
+            "UPDATE compaction_jobs SET state = 'local-committed', replacement_bytes = ?2, \
+             measured_first_year_net_savings = COALESCE(?3, measured_first_year_net_savings), updated_unix = ?4 WHERE job_id = ?1",
+            params![job.job_id.to_string(), review.replacement_bytes as i64, review.savings, now_unix()],
         )?;
         connection.execute(
             "INSERT INTO transaction_log (operation, entity_kind, entity_id, detail, created_unix) \
@@ -1101,12 +1219,19 @@ fn compaction_report(catalog: &Catalog, job: CompactionJob) -> Result<Compaction
             |row| row.get::<_, i64>(0),
         )? as u64
     };
+    let measured_savings = catalog.connection().query_row(
+        "SELECT measured_first_year_net_savings FROM compaction_jobs WHERE job_id = ?1",
+        params![job.job_id.to_string()],
+        |row| row.get::<_, Option<f64>>(0),
+    )?;
     Ok(CompactionReport {
         job_id: job.job_id,
         old_pack_id: job.old_pack_id,
         new_pack_ids,
         records_evacuated: job.live_records,
         bytes_evacuated: bytes,
+        replacement_bytes: bytes,
+        measured_first_year_net_savings: measured_savings,
         state: job.state,
         original_pack_deleted,
     })

@@ -1,10 +1,10 @@
-use glacierpack::backup::{backup_path_with_decider, scan_source_filtered};
-use glacierpack::catalog::Catalog;
-use glacierpack::config::Config;
-use glacierpack::decider::{load_selection, validate_selection_root};
-use glacierpack::keys::Keyring;
-use glacierpack::planner::{PacketPlanOptions, plan_packets_with_decider};
-use glacierpack::storage::LocalStorage;
+use glacierfs::backup::{backup_path_with_decider, scan_source_filtered};
+use glacierfs::catalog::Catalog;
+use glacierfs::config::Config;
+use glacierfs::decider::{load_selection, validate_selection_root};
+use glacierfs::keys::Keyring;
+use glacierfs::planner::{PacketPlanOptions, plan_packets_with_decider};
+use glacierfs::storage::LocalStorage;
 use std::fs;
 use tempfile::TempDir;
 use uuid::Uuid;

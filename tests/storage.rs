@@ -1,8 +1,9 @@
-use glacierpack::model::{MAX_S3_MULTIPART_PARTS, MAX_S3_OBJECT_SIZE, StorageClass};
-use glacierpack::storage::{
-    ListRequest, LocalConfig, LocalStorage, MultipartPart, MultipartState, MultipartStore,
-    ObjectRef, ObjectStorage, PutOptions, RestoreStatus, RestoreTier, SqliteMultipartStore,
-    is_not_found, is_precondition_failed, plan_upload, validate_key, validate_metadata,
+use glacierfs::model::{MAX_S3_MULTIPART_PARTS, MAX_S3_OBJECT_SIZE, StorageClass};
+use glacierfs::storage::{
+    ListRequest, LocalConfig, LocalStorage, MultipartManifest, MultipartPart, MultipartState,
+    MultipartStore, ObjectRef, ObjectStorage, PutOptions, RestoreStatus, RestoreTier,
+    SqliteMultipartStore, is_not_found, is_precondition_failed, plan_upload, validate_key,
+    validate_metadata,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -219,19 +220,60 @@ fn multipart_state_resumes_after_reopen() {
     assert!(store.load("bucket", "pack").unwrap().is_none());
 }
 
+#[test]
+fn multipart_resume_requires_the_same_generation_identity() {
+    let root = TempDir::new().unwrap();
+    let store = SqliteMultipartStore::open(&root.path().join("jobs.db")).unwrap();
+    let object = ObjectRef::new("bucket", "pack");
+    let plan = plan_upload(2 * GIB, 64 * MIB, 64 * MIB as usize).unwrap();
+    let capsule = uuid::Uuid::new_v4();
+    let snapshot = uuid::Uuid::new_v4();
+    let manifest = MultipartManifest::new(2 * GIB, &plan, [9; 32], capsule, snapshot);
+    let state = MultipartState::new(&object, "upload-id", 64 * MIB as usize, 2 * GIB)
+        .with_manifest(Some(manifest.clone()));
+    state
+        .validate_resume(2 * GIB, &plan, Some(&manifest))
+        .unwrap();
+    store.save(&state).unwrap();
+    let reopened = store.load("bucket", "pack").unwrap().unwrap();
+    assert_eq!(reopened.manifest, Some(manifest.clone()));
+
+    let mut changed_hash = manifest.clone();
+    changed_hash.full_pack_checksum[0] ^= 1;
+    assert!(
+        reopened
+            .validate_resume(2 * GIB, &plan, Some(&changed_hash))
+            .is_err()
+    );
+    let changed_snapshot =
+        MultipartManifest::new(2 * GIB, &plan, [9; 32], capsule, uuid::Uuid::new_v4());
+    assert!(
+        reopened
+            .validate_resume(2 * GIB, &plan, Some(&changed_snapshot))
+            .is_err()
+    );
+    assert!(reopened.validate_resume(2 * GIB, &plan, None).is_err());
+    let other_plan = plan_upload(3 * GIB, 64 * MIB, 64 * MIB as usize).unwrap();
+    assert!(
+        reopened
+            .validate_resume(3 * GIB, &other_plan, Some(&manifest))
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn faults_and_opaque_input_validation_are_enforced() {
     let root = TempDir::new().unwrap();
     let storage = LocalStorage::open(root.path()).unwrap();
     let object = ObjectRef::new("bucket", "opaque");
-    storage.faults().fail(glacierpack::storage::op::PUT_BYTES);
+    storage.faults().fail(glacierfs::storage::op::PUT_BYTES);
     assert!(
         storage
             .put_bytes(&object, b"x", &PutOptions::new())
             .await
             .is_err()
     );
-    storage.faults().heal(glacierpack::storage::op::PUT_BYTES);
+    storage.faults().heal(glacierfs::storage::op::PUT_BYTES);
     storage
         .put_bytes(&object, b"x", &PutOptions::new())
         .await

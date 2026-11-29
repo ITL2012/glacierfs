@@ -2,8 +2,9 @@
 
 use crate::capsule::open_capsule;
 use crate::catalog::{
-    CapsuleInput, CapsuleRecord, Catalog, DatasetRecord, EntryKind, LogicalEntry, MAX_PATH_DEPTH,
-    NamespaceEntry, PackInsert, SnapshotRecord, SnapshotSpec, SnapshotStatus,
+    CapsuleInput, CapsuleRecord, Catalog, DatasetRecord, DirectoryId, EntryKind, LogicalEntry,
+    MAX_PATH_DEPTH, NamespaceEntry, PackInsert, RecoveryDirectory, RecoveryDirectoryEntry,
+    SnapshotRecord, SnapshotSpec, SnapshotStatus,
 };
 use crate::crypto::{NONCE_LEN, open, random_nonce, seal};
 use crate::keys::Keyring;
@@ -15,6 +16,7 @@ use crate::storage::{
 };
 use crate::{Error, Result};
 use rusqlite::{OptionalExtension, params};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,17 +24,57 @@ use uuid::Uuid;
 
 const CATALOG_MAGIC: &[u8; 8] = b"GPKCAT1\0";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"GPKSNP1\0";
+const DIRECTORY_MAGIC: &[u8; 8] = b"GPKDIR1\0";
 const ENVELOPE_HEADER_LEN: usize = 8 + 2 + 1 + 1 + 16 + 16 + 8 + 8 + NONCE_LEN;
 const MAX_CATALOG_PLAINTEXT: usize = 512 * 1024 * 1024;
 const MAX_SNAPSHOT_PLAINTEXT: usize = 128 * 1024 * 1024;
+const MAX_DIRECTORY_PLAINTEXT: usize = 16 * 1024 * 1024;
 const MAX_REMOTE_OBJECT: u64 = 600 * 1024 * 1024;
+const MAX_DIRECTORY_OBJECT: u64 = 20 * 1024 * 1024;
 const CATALOG_AAD: &[u8] = b"glacierpack/v1/remote-catalog";
 const SNAPSHOT_AAD: &[u8] = b"glacierpack/v1/snapshot-manifest";
+const DIRECTORY_AAD: &[u8] = b"glacierpack/v1/recovery-directory";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub snapshot: SnapshotRecord,
     pub entries: Vec<NamespaceEntry>,
+    #[serde(default)]
+    pub directories: Vec<RecoveryDirectoryReference>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryDirectoryReference {
+    pub directory_id: DirectoryId,
+    pub checksum: [u8; 32],
+    pub entry_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryProofStep {
+    pub directory: RecoveryDirectory,
+    pub target_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamespaceProof {
+    pub snapshot_id: Uuid,
+    pub root_directory_id: DirectoryId,
+    pub path: String,
+    pub steps: Vec<DirectoryProofStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacySnapshotManifest {
+    snapshot: SnapshotRecord,
+    entries: Vec<NamespaceEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotReference {
+    pub snapshot_id: Uuid,
+    pub manifest_checksum: [u8; 32],
+    pub retained: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,7 +97,24 @@ pub struct RemoteCatalog {
     pub created_unix: i64,
     pub datasets: Vec<DatasetRecord>,
     pub manifests: Vec<SnapshotManifest>,
+    #[serde(default)]
+    pub snapshot_references: Vec<SnapshotReference>,
     pub packs: Vec<RecoveryPack>,
+    #[serde(default)]
+    pub dataset_profiles: Vec<crate::catalog::DatasetProfileRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyRemoteCatalog {
+    format_version: u16,
+    generation_id: Uuid,
+    vault_id: Uuid,
+    created_unix: i64,
+    datasets: Vec<DatasetRecord>,
+    manifests: Vec<SnapshotManifest>,
+    #[serde(default)]
+    snapshot_references: Vec<SnapshotReference>,
+    packs: Vec<RecoveryPack>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +154,12 @@ enum EnvelopeCompression {
     Zstd,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum EnvelopeEncoding {
+    Json,
+    Bincode,
+}
+
 fn envelope_aad(domain: &[u8], vault_id: Uuid, object_id: Uuid) -> Vec<u8> {
     let mut aad = Vec::with_capacity(domain.len() + 34);
     aad.extend_from_slice(domain);
@@ -115,7 +180,8 @@ fn seal_envelope<T: Serialize>(
     compression_level: i32,
     maximum_plaintext: usize,
 ) -> Result<Vec<u8>> {
-    let plaintext = serde_json::to_vec(value)?;
+    let plaintext = bincode::serde::encode_to_vec(value, bincode::config::standard())
+        .map_err(|error| Error::Other(error.into()))?;
     if plaintext.len() > maximum_plaintext {
         return Err(Error::UnsafeOperation(format!(
             "encrypted metadata exceeds its {maximum_plaintext} byte format limit"
@@ -142,7 +208,7 @@ fn seal_envelope<T: Serialize>(
         EnvelopeCompression::None => 0,
         EnvelopeCompression::Zstd => 1,
     });
-    bytes.push(0);
+    bytes.push(1);
     bytes.extend_from_slice(object_id.as_bytes());
     bytes.extend_from_slice(vault_id.as_bytes());
     bytes.extend_from_slice(&(plaintext.len() as u64).to_le_bytes());
@@ -159,7 +225,7 @@ fn open_envelope(
     keyring: &Keyring,
     key_for_id: impl FnOnce(Uuid) -> zeroize::Zeroizing<[u8; 32]>,
     maximum_plaintext: usize,
-) -> Result<(Uuid, Vec<u8>)> {
+) -> Result<(Uuid, Vec<u8>, EnvelopeEncoding)> {
     if bytes.len() < ENVELOPE_HEADER_LEN + 16 || &bytes[..8] != expected_magic {
         return Err(Error::Integrity(
             "invalid encrypted metadata envelope".into(),
@@ -170,11 +236,20 @@ fn open_envelope(
             .try_into()
             .map_err(|_| Error::Integrity("truncated metadata version".into()))?,
     );
-    if version != CATALOG_FORMAT_VERSION || bytes[11] != 0 {
+    if version != CATALOG_FORMAT_VERSION {
         return Err(Error::Unsupported(format!(
             "remote metadata format version {version}"
         )));
     }
+    let encoding = match bytes[11] {
+        0 => EnvelopeEncoding::Json,
+        1 => EnvelopeEncoding::Bincode,
+        other => {
+            return Err(Error::Unsupported(format!(
+                "remote metadata encoding {other}"
+            )));
+        }
+    };
     let compression = match bytes[10] {
         0 => EnvelopeCompression::None,
         1 => EnvelopeCompression::Zstd,
@@ -223,11 +298,31 @@ fn open_envelope(
             "remote metadata plaintext length mismatch".into(),
         ));
     }
-    Ok((object_id, plaintext))
+    Ok((object_id, plaintext, encoding))
+}
+
+fn decode_envelope_value<T: DeserializeOwned>(
+    encoding: EnvelopeEncoding,
+    plaintext: &[u8],
+) -> Result<T> {
+    match encoding {
+        EnvelopeEncoding::Json => Ok(serde_json::from_slice(plaintext)?),
+        EnvelopeEncoding::Bincode => {
+            let (value, consumed) =
+                bincode::serde::decode_from_slice(plaintext, bincode::config::standard())
+                    .map_err(|error| Error::Other(error.into()))?;
+            if consumed != plaintext.len() {
+                return Err(Error::Integrity(
+                    "bincode metadata contains trailing bytes".into(),
+                ));
+            }
+            Ok(value)
+        }
+    }
 }
 
 pub fn open_remote_catalog(bytes: &[u8], keys: &Keyring) -> Result<RemoteCatalog> {
-    let (generation_id, plaintext) = open_envelope(
+    let (generation_id, plaintext, encoding) = open_envelope(
         CATALOG_MAGIC,
         CATALOG_AAD,
         bytes,
@@ -235,7 +330,24 @@ pub fn open_remote_catalog(bytes: &[u8], keys: &Keyring) -> Result<RemoteCatalog
         |id| keys.catalog_key(id),
         MAX_CATALOG_PLAINTEXT,
     )?;
-    let catalog: RemoteCatalog = serde_json::from_slice(&plaintext)?;
+    let catalog = match decode_envelope_value::<RemoteCatalog>(encoding, &plaintext) {
+        Ok(catalog) => catalog,
+        Err(new_format_error) => {
+            let legacy: LegacyRemoteCatalog =
+                decode_envelope_value(encoding, &plaintext).map_err(|_| new_format_error)?;
+            RemoteCatalog {
+                format_version: legacy.format_version,
+                generation_id: legacy.generation_id,
+                vault_id: legacy.vault_id,
+                created_unix: legacy.created_unix,
+                datasets: legacy.datasets,
+                manifests: legacy.manifests,
+                snapshot_references: legacy.snapshot_references,
+                packs: legacy.packs,
+                dataset_profiles: Vec::new(),
+            }
+        }
+    };
     if catalog.generation_id != generation_id
         || catalog.vault_id != keys.vault_id()
         || catalog.format_version != CATALOG_FORMAT_VERSION
@@ -246,7 +358,7 @@ pub fn open_remote_catalog(bytes: &[u8], keys: &Keyring) -> Result<RemoteCatalog
 }
 
 pub fn open_snapshot_manifest(bytes: &[u8], keys: &Keyring) -> Result<SnapshotManifest> {
-    let (snapshot_id, plaintext) = open_envelope(
+    let (snapshot_id, plaintext, encoding) = open_envelope(
         SNAPSHOT_MAGIC,
         SNAPSHOT_AAD,
         bytes,
@@ -254,7 +366,18 @@ pub fn open_snapshot_manifest(bytes: &[u8], keys: &Keyring) -> Result<SnapshotMa
         |id| keys.snapshot_key(id),
         MAX_SNAPSHOT_PLAINTEXT,
     )?;
-    let manifest: SnapshotManifest = serde_json::from_slice(&plaintext)?;
+    let manifest = match decode_envelope_value::<SnapshotManifest>(encoding, &plaintext) {
+        Ok(manifest) => manifest,
+        Err(new_format_error) => {
+            let legacy: LegacySnapshotManifest =
+                decode_envelope_value(encoding, &plaintext).map_err(|_| new_format_error)?;
+            SnapshotManifest {
+                snapshot: legacy.snapshot,
+                entries: legacy.entries,
+                directories: Vec::new(),
+            }
+        }
+    };
     if manifest.snapshot.snapshot_id != snapshot_id
         || manifest.snapshot.vault_id != keys.vault_id()
         || manifest.snapshot.format_version != CATALOG_FORMAT_VERSION
@@ -263,7 +386,120 @@ pub fn open_snapshot_manifest(bytes: &[u8], keys: &Keyring) -> Result<SnapshotMa
             "snapshot manifest identity mismatch".into(),
         ));
     }
+    let mut unique = BTreeSet::new();
+    for directory in &manifest.directories {
+        if !unique.insert(directory.directory_id) {
+            return Err(Error::Integrity(
+                "duplicate directory reference in snapshot manifest".into(),
+            ));
+        }
+    }
+    if !manifest.directories.is_empty()
+        && manifest
+            .directories
+            .last()
+            .is_none_or(|root| root.directory_id != manifest.snapshot.root_directory_id)
+    {
+        return Err(Error::Integrity(
+            "directory manifest does not end at the authenticated snapshot root".into(),
+        ));
+    }
     Ok(manifest)
+}
+
+fn directory_object_id(snapshot_id: Uuid, directory_id: &DirectoryId) -> Uuid {
+    let digest = Sha256::new()
+        .chain_update(b"glacierpack/v1/recovery-directory-id")
+        .chain_update(snapshot_id.as_bytes())
+        .chain_update(directory_id)
+        .finalize();
+    Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix is 16 bytes"))
+}
+
+fn directory_object(
+    bucket: &str,
+    prefix: &str,
+    snapshot_id: Uuid,
+    directory_id: &DirectoryId,
+) -> ObjectRef {
+    ObjectRef::new(
+        bucket,
+        format!(
+            "{prefix}/d/{}.gpd",
+            directory_object_id(snapshot_id, directory_id)
+        ),
+    )
+}
+
+fn seal_recovery_directory(
+    node: &RecoveryDirectory,
+    snapshot_id: Uuid,
+    keys: &Keyring,
+    compression_level: i32,
+) -> Result<Vec<u8>> {
+    seal_envelope(
+        DIRECTORY_MAGIC,
+        DIRECTORY_AAD,
+        directory_object_id(snapshot_id, &node.directory_id),
+        keys.vault_id(),
+        node,
+        &keys.snapshot_key(snapshot_id),
+        compression_level,
+        MAX_DIRECTORY_PLAINTEXT,
+    )
+}
+
+pub fn open_recovery_directory(
+    bytes: &[u8],
+    keys: &Keyring,
+    snapshot_id: Uuid,
+    expected_directory_id: &DirectoryId,
+) -> Result<RecoveryDirectory> {
+    let (object_id, plaintext, encoding) = open_envelope(
+        DIRECTORY_MAGIC,
+        DIRECTORY_AAD,
+        bytes,
+        keys,
+        |_| keys.snapshot_key(snapshot_id),
+        MAX_DIRECTORY_PLAINTEXT,
+    )?;
+    if object_id != directory_object_id(snapshot_id, expected_directory_id) {
+        return Err(Error::Integrity(
+            "recovery directory identity mismatch".into(),
+        ));
+    }
+    let node: RecoveryDirectory = decode_envelope_value(encoding, &plaintext)?;
+    Catalog::validate_recovery_directory(&node)?;
+    if &node.directory_id != expected_directory_id {
+        return Err(Error::Integrity(
+            "recovery directory does not match its reference".into(),
+        ));
+    }
+    Ok(node)
+}
+
+pub async fn load_recovery_directory(
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+    snapshot_id: Uuid,
+    reference: &RecoveryDirectoryReference,
+) -> Result<RecoveryDirectory> {
+    let object = directory_object(bucket, prefix, snapshot_id, &reference.directory_id);
+    let bytes = storage.get_bytes(&object, MAX_DIRECTORY_OBJECT).await?;
+    if Sha256::digest(&bytes).as_slice() != reference.checksum {
+        return Err(Error::Integrity(
+            "recovery directory ciphertext checksum mismatch".into(),
+        ));
+    }
+    let node = open_recovery_directory(&bytes, keys, snapshot_id, &reference.directory_id)?;
+    if node.entries.len() as u64 != reference.entry_count {
+        return Err(Error::Integrity(
+            "recovery directory entry count mismatch".into(),
+        ));
+    }
+    Ok(node)
 }
 
 fn uuid_at(bytes: &[u8], offset: usize) -> Result<Uuid> {
@@ -293,17 +529,32 @@ pub fn export_catalog(
 ) -> Result<RemoteCatalog> {
     let datasets = catalog.list_datasets()?;
     let mut manifests = Vec::new();
+    let mut snapshot_references = Vec::new();
     for dataset in &datasets {
         for mut snapshot in catalog.list_snapshots(dataset.dataset_id)? {
-            if snapshot.snapshot_id == committed_snapshot_id {
+            if snapshot.snapshot_id == committed_snapshot_id
+                && snapshot.status == SnapshotStatus::Prepared
+            {
                 snapshot.status = SnapshotStatus::Complete;
                 snapshot.committed_unix = Some(now_unix());
             }
             if snapshot.status != SnapshotStatus::Complete {
                 continue;
             }
-            let entries = catalog.list_namespace(snapshot.root_directory_id, MAX_PATH_DEPTH)?;
-            manifests.push(SnapshotManifest { snapshot, entries });
+            if snapshot.snapshot_id == committed_snapshot_id {
+                let entries = catalog.list_namespace(snapshot.root_directory_id, MAX_PATH_DEPTH)?;
+                manifests.push(SnapshotManifest {
+                    snapshot,
+                    entries,
+                    directories: Vec::new(),
+                });
+            } else {
+                snapshot_references.push(SnapshotReference {
+                    snapshot_id: snapshot.snapshot_id,
+                    manifest_checksum: snapshot.manifest_checksum,
+                    retained: snapshot.retained,
+                });
+            }
         }
     }
     if !manifests
@@ -348,6 +599,7 @@ pub fn export_catalog(
                 total_compressed_bytes: pack.total_compressed_bytes,
                 total_encrypted_bytes: pack.total_encrypted_bytes,
                 pack_checksum: pack.pack_checksum,
+                xl_manifest: catalog.xl_manifest(pack.pack_id)?,
             },
             capsule: catalog.get_capsule(pack.pack_id)?,
             replicas: catalog.list_replicas(pack.pack_id)?,
@@ -360,7 +612,9 @@ pub fn export_catalog(
         created_unix: now_unix(),
         datasets,
         manifests,
+        snapshot_references,
         packs,
+        dataset_profiles: catalog.list_dataset_profiles()?,
     })
 }
 
@@ -377,6 +631,37 @@ pub async fn catalog_root_etag(
         Err(error) if is_not_found(&error) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+async fn publish_target_directories(
+    catalog: &Catalog,
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+    snapshot: &SnapshotRecord,
+    compression_level: i32,
+) -> Result<Vec<RecoveryDirectoryReference>> {
+    let mut references = Vec::new();
+    for directory_id in catalog.recovery_directory_ids(snapshot.root_directory_id)? {
+        let node = catalog.recovery_directory(directory_id)?;
+        let object = directory_object(bucket, prefix, snapshot.snapshot_id, &directory_id);
+        let mut bytes =
+            seal_recovery_directory(&node, snapshot.snapshot_id, keys, compression_level)?;
+        if let Err(error) = put_new_bytes(storage, &object, &bytes).await {
+            if !is_precondition_failed(&error) {
+                return Err(error);
+            }
+            bytes = storage.get_bytes(&object, MAX_DIRECTORY_OBJECT).await?;
+            open_recovery_directory(&bytes, keys, snapshot.snapshot_id, &directory_id)?;
+        }
+        references.push(RecoveryDirectoryReference {
+            directory_id,
+            checksum: Sha256::digest(&bytes).into(),
+            entry_count: node.entries.len() as u64,
+        });
+    }
+    Ok(references)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -404,18 +689,30 @@ pub async fn publish_catalog(
         }
     }
     let generation_id = Uuid::new_v4();
-    let remote = export_catalog(catalog, generation_id, committed_snapshot_id)?;
-    let target = remote
+    let mut remote = export_catalog(catalog, generation_id, committed_snapshot_id)?;
+    let target_index = remote
         .manifests
         .iter()
-        .find(|manifest| manifest.snapshot.snapshot_id == committed_snapshot_id)
+        .position(|manifest| manifest.snapshot.snapshot_id == committed_snapshot_id)
         .ok_or_else(|| Error::Integrity("target snapshot manifest missing".into()))?;
-    let manifest_bytes = seal_envelope(
+    let mut target = remote.manifests.remove(target_index);
+    target.directories = publish_target_directories(
+        catalog,
+        storage,
+        keys,
+        bucket,
+        prefix,
+        &target.snapshot,
+        compression_level,
+    )
+    .await?;
+    target.entries.clear();
+    let mut manifest_bytes = seal_envelope(
         SNAPSHOT_MAGIC,
         SNAPSHOT_AAD,
         committed_snapshot_id,
         keys.vault_id(),
-        target,
+        &target,
         &keys.snapshot_key(committed_snapshot_id),
         compression_level,
         MAX_SNAPSHOT_PLAINTEXT,
@@ -437,7 +734,14 @@ pub async fn publish_catalog(
                 "existing snapshot manifest does not match the committed namespace".into(),
             ));
         }
+        manifest_bytes = existing;
     }
+    remote.manifests.clear();
+    remote.snapshot_references.push(SnapshotReference {
+        snapshot_id: target.snapshot.snapshot_id,
+        manifest_checksum: target.snapshot.manifest_checksum,
+        retained: target.snapshot.retained,
+    });
 
     let catalog_bytes = seal_envelope(
         CATALOG_MAGIC,
@@ -519,7 +823,7 @@ async fn put_new_bytes(
     Ok(())
 }
 
-pub async fn load_latest_catalog(
+pub async fn load_latest_catalog_metadata(
     storage: &dyn ObjectStorage,
     keys: &Keyring,
     bucket: &str,
@@ -548,11 +852,147 @@ pub async fn load_latest_catalog(
     Ok((catalog, pointer))
 }
 
-pub fn import_remote_catalog(
-    catalog: &Catalog,
-    remote: &RemoteCatalog,
-    pointer: &CatalogPointer,
-) -> Result<RecoveryReport> {
+pub async fn load_snapshot_manifest(
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+    reference: &SnapshotReference,
+) -> Result<SnapshotManifest> {
+    let object = ObjectRef::new(
+        bucket,
+        format!("{prefix}/snapshots/{}.gps", reference.snapshot_id),
+    );
+    let bytes = storage.get_bytes(&object, MAX_REMOTE_OBJECT).await?;
+    let mut manifest = open_snapshot_manifest(&bytes, keys)?;
+    manifest.snapshot.retained = reference.retained;
+    if manifest.snapshot.snapshot_id != reference.snapshot_id
+        || manifest.snapshot.manifest_checksum != reference.manifest_checksum
+    {
+        return Err(Error::Integrity(format!(
+            "snapshot reference {} does not match its immutable manifest",
+            reference.snapshot_id
+        )));
+    }
+    Ok(manifest)
+}
+
+fn flatten_recovery_directories(
+    root: DirectoryId,
+    nodes: &BTreeMap<DirectoryId, RecoveryDirectory>,
+) -> Result<Vec<NamespaceEntry>> {
+    fn visit(
+        directory_id: DirectoryId,
+        prefix: &str,
+        depth: usize,
+        nodes: &BTreeMap<DirectoryId, RecoveryDirectory>,
+        visited: &mut BTreeSet<DirectoryId>,
+        output: &mut Vec<NamespaceEntry>,
+    ) -> Result<()> {
+        if depth > MAX_PATH_DEPTH {
+            return Err(Error::Integrity("recovery directory depth exceeded".into()));
+        }
+        visited.insert(directory_id);
+        let node = nodes.get(&directory_id).ok_or_else(|| {
+            Error::Integrity("snapshot references a missing recovery directory".into())
+        })?;
+        for entry in &node.entries {
+            let path = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            output.push(NamespaceEntry {
+                path: path.clone(),
+                kind: entry.kind,
+                directory_id: (entry.kind == EntryKind::Directory).then_some(entry.reference),
+                file_id: (entry.kind != EntryKind::Directory).then_some(entry.reference),
+                content_id: entry.content_id,
+                plaintext_sha256: entry.plaintext_sha256,
+                original_size: entry.original_size,
+                metadata: entry.metadata.clone(),
+            });
+            if entry.kind == EntryKind::Directory {
+                visit(entry.reference, &path, depth + 1, nodes, visited, output)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut output = Vec::new();
+    visit(root, "", 0, nodes, &mut visited, &mut output)?;
+    if visited.len() != nodes.len() {
+        return Err(Error::Integrity(
+            "snapshot contains unreferenced recovery directories".into(),
+        ));
+    }
+    Ok(output)
+}
+
+pub async fn hydrate_snapshot_manifest(
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+    manifest: &mut SnapshotManifest,
+) -> Result<()> {
+    if manifest.directories.is_empty() {
+        return Ok(());
+    }
+    let mut nodes = BTreeMap::new();
+    for reference in &manifest.directories {
+        let node = load_recovery_directory(
+            storage,
+            keys,
+            bucket,
+            prefix,
+            manifest.snapshot.snapshot_id,
+            reference,
+        )
+        .await?;
+        nodes.insert(reference.directory_id, node);
+    }
+    manifest.entries = flatten_recovery_directories(manifest.snapshot.root_directory_id, &nodes)?;
+    Ok(())
+}
+
+pub async fn hydrate_remote_catalog(
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+    catalog: &mut RemoteCatalog,
+) -> Result<()> {
+    let references = catalog.snapshot_references.clone();
+    for reference in references {
+        let mut manifest =
+            load_snapshot_manifest(storage, keys, bucket, prefix, &reference).await?;
+        hydrate_snapshot_manifest(storage, keys, bucket, prefix, &mut manifest).await?;
+        catalog.manifests.push(manifest);
+    }
+    catalog.manifests.sort_by(|left, right| {
+        left.snapshot
+            .created_unix
+            .cmp(&right.snapshot.created_unix)
+            .then_with(|| left.snapshot.snapshot_id.cmp(&right.snapshot.snapshot_id))
+    });
+    Ok(())
+}
+
+pub async fn load_latest_catalog(
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+) -> Result<(RemoteCatalog, CatalogPointer)> {
+    let (mut catalog, pointer) =
+        load_latest_catalog_metadata(storage, keys, bucket, prefix).await?;
+    hydrate_remote_catalog(storage, keys, bucket, prefix, &mut catalog).await?;
+    Ok((catalog, pointer))
+}
+
+fn begin_remote_import(catalog: &Catalog, remote: &RemoteCatalog) -> Result<RecoveryReport> {
     if !catalog.is_empty()? {
         return Err(Error::UnsafeOperation(
             "catalog recovery requires an empty destination catalog".into(),
@@ -574,6 +1014,9 @@ pub fn import_remote_catalog(
     for dataset in &remote.datasets {
         catalog.import_dataset(dataset)?;
         report.datasets_recovered += 1;
+    }
+    for profile in &remote.dataset_profiles {
+        catalog.set_dataset_profile(profile.dataset_id, &profile.profile)?;
     }
     for pack in &remote.packs {
         let mut insert = PackInsert::verified(
@@ -606,8 +1049,172 @@ pub fn import_remote_catalog(
         }
         report.packs_recovered += 1;
     }
+    Ok(report)
+}
 
+fn finish_remote_import(
+    catalog: &Catalog,
+    remote: &RemoteCatalog,
+    pointer: &CatalogPointer,
+    mut report: RecoveryReport,
+) -> Result<RecoveryReport> {
+    catalog.integrity_check()?;
+    catalog.record_generation_id(
+        remote.generation_id,
+        Some(&pointer.object.bucket),
+        Some(&pointer.object.key),
+        &pointer.checksum,
+    )?;
+    if !report.missing_capsules.is_empty() {
+        report.warnings.push(
+            "logical recovery succeeded, but some packs lack an independent recovery capsule"
+                .into(),
+        );
+    }
+    Ok(report)
+}
+
+fn import_legacy_manifest(
+    catalog: &Catalog,
+    manifest: &SnapshotManifest,
+    report: &mut RecoveryReport,
+) -> Result<()> {
+    let snapshot = &manifest.snapshot;
+    if snapshot.status != SnapshotStatus::Complete {
+        return Err(Error::Integrity(
+            "remote catalog contains an incomplete committed manifest".into(),
+        ));
+    }
+    let entries: Vec<LogicalEntry> = manifest
+        .entries
+        .iter()
+        .map(|entry| LogicalEntry {
+            path: entry.path.clone(),
+            kind: entry.kind,
+            metadata: entry.metadata.clone(),
+            content_id: (entry.kind == EntryKind::File)
+                .then_some(entry.content_id)
+                .flatten(),
+            plaintext_sha256: (entry.kind == EntryKind::File)
+                .then_some(entry.plaintext_sha256)
+                .flatten(),
+            original_size: (entry.kind == EntryKind::File)
+                .then_some(entry.original_size)
+                .flatten(),
+        })
+        .collect();
+    let prepared = catalog.prepare_snapshot_with_id(
+        snapshot.snapshot_id,
+        &SnapshotSpec {
+            dataset_id: snapshot.dataset_id,
+            parent_snapshot_id: snapshot.parent_snapshot_id,
+            created_unix: snapshot.created_unix,
+            format_version: snapshot.format_version,
+        },
+        &entries,
+    )?;
+    if prepared.root_directory_id != snapshot.root_directory_id
+        || prepared.manifest_checksum != snapshot.manifest_checksum
+    {
+        return Err(Error::Integrity(format!(
+            "snapshot {} does not reproduce its authenticated namespace checksum",
+            snapshot.snapshot_id
+        )));
+    }
+    if snapshot.retained && !prepared.required_contents.is_empty() {
+        return Err(Error::NotArchived(format!(
+            "snapshot {} references packs absent from the remote catalog",
+            snapshot.snapshot_id
+        )));
+    }
+    if !snapshot.retained && !prepared.required_contents.is_empty() {
+        report.warnings.push(format!(
+            "non-retained snapshot {} is a namespace tombstone; some historical content is no longer present",
+            snapshot.snapshot_id
+        ));
+    }
+    if snapshot.retained {
+        catalog.complete_snapshot(snapshot.snapshot_id)?;
+    } else {
+        catalog.connection().execute(
+            "UPDATE snapshots SET status = 'complete', committed_unix = ?2, retained = 0 WHERE snapshot_id = ?1",
+            params![snapshot.snapshot_id.to_string(), snapshot.committed_unix],
+        )?;
+    }
+    catalog.set_snapshot_retained(snapshot.snapshot_id, snapshot.retained)?;
+    catalog.connection().execute(
+        "UPDATE snapshots SET committed_unix = ?2 WHERE snapshot_id = ?1",
+        params![snapshot.snapshot_id.to_string(), snapshot.committed_unix],
+    )?;
+    report.snapshots_recovered += 1;
+    report.aliases_available += manifest.entries.len() as u64;
+    Ok(())
+}
+
+pub fn import_remote_catalog(
+    catalog: &Catalog,
+    remote: &RemoteCatalog,
+    pointer: &CatalogPointer,
+) -> Result<RecoveryReport> {
+    let mut report = begin_remote_import(catalog, remote)?;
     let mut pending: Vec<SnapshotManifest> = remote.manifests.clone();
+    let mut imported = BTreeSet::new();
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut deferred = Vec::new();
+        for manifest in pending {
+            let snapshot = &manifest.snapshot;
+            if snapshot
+                .parent_snapshot_id
+                .is_some_and(|parent| !imported.contains(&parent))
+            {
+                deferred.push(manifest);
+                continue;
+            }
+            import_legacy_manifest(catalog, &manifest, &mut report)?;
+            imported.insert(snapshot.snapshot_id);
+        }
+        pending = deferred;
+        if pending.len() == before {
+            return Err(Error::Integrity(
+                "snapshot parent graph is incomplete or cyclic".into(),
+            ));
+        }
+    }
+    finish_remote_import(catalog, remote, pointer, report)
+}
+
+pub async fn recover_latest_catalog(
+    catalog: &Catalog,
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+) -> Result<RecoveryReport> {
+    let (remote, pointer) = load_latest_catalog_metadata(storage, keys, bucket, prefix).await?;
+    import_remote_catalog_streaming(catalog, storage, keys, bucket, prefix, &remote, &pointer).await
+}
+
+pub async fn import_remote_catalog_streaming(
+    catalog: &Catalog,
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+    remote: &RemoteCatalog,
+    pointer: &CatalogPointer,
+) -> Result<RecoveryReport> {
+    let mut report = begin_remote_import(catalog, remote)?;
+    let mut pending = remote.manifests.clone();
+    for reference in &remote.snapshot_references {
+        pending.push(load_snapshot_manifest(storage, keys, bucket, prefix, reference).await?);
+    }
+    pending.sort_by(|left, right| {
+        left.snapshot
+            .created_unix
+            .cmp(&right.snapshot.created_unix)
+            .then_with(|| left.snapshot.snapshot_id.cmp(&right.snapshot.snapshot_id))
+    });
     let mut imported = BTreeSet::new();
     while !pending.is_empty() {
         let before = pending.len();
@@ -626,70 +1233,32 @@ pub fn import_remote_catalog(
                     "remote catalog contains an incomplete committed manifest".into(),
                 ));
             }
-            let entries: Vec<LogicalEntry> = manifest
-                .entries
-                .iter()
-                .map(|entry| LogicalEntry {
-                    path: entry.path.clone(),
-                    kind: entry.kind,
-                    metadata: entry.metadata.clone(),
-                    content_id: (entry.kind == EntryKind::File)
-                        .then_some(entry.content_id)
-                        .flatten(),
-                    plaintext_sha256: (entry.kind == EntryKind::File)
-                        .then_some(entry.plaintext_sha256)
-                        .flatten(),
-                    original_size: (entry.kind == EntryKind::File)
-                        .then_some(entry.original_size)
-                        .flatten(),
-                })
-                .collect();
-            let prepared = catalog.prepare_snapshot_with_id(
-                snapshot.snapshot_id,
-                &SnapshotSpec {
-                    dataset_id: snapshot.dataset_id,
-                    parent_snapshot_id: snapshot.parent_snapshot_id,
-                    created_unix: snapshot.created_unix,
-                    format_version: snapshot.format_version,
-                },
-                &entries,
-            )?;
-            if prepared.root_directory_id != snapshot.root_directory_id
-                || prepared.manifest_checksum != snapshot.manifest_checksum
-            {
-                return Err(Error::Integrity(format!(
-                    "snapshot {} does not reproduce its authenticated namespace checksum",
-                    snapshot.snapshot_id
-                )));
-            }
-            if snapshot.retained && !prepared.required_contents.is_empty() {
-                return Err(Error::NotArchived(format!(
-                    "snapshot {} references packs absent from the remote catalog",
-                    snapshot.snapshot_id
-                )));
-            }
-            if !snapshot.retained && !prepared.required_contents.is_empty() {
-                report.warnings.push(format!(
-                    "non-retained snapshot {} is a namespace tombstone; some historical content is no longer present",
-                    snapshot.snapshot_id
-                ));
-            }
-            if snapshot.retained {
-                catalog.complete_snapshot(snapshot.snapshot_id)?;
+            if manifest.directories.is_empty() {
+                import_legacy_manifest(catalog, &manifest, &mut report)?;
             } else {
-                catalog.connection().execute(
-                    "UPDATE snapshots SET status = 'complete', committed_unix = ?2, retained = 0 WHERE snapshot_id = ?1",
-                    params![snapshot.snapshot_id.to_string(), snapshot.committed_unix],
-                )?;
+                for reference in &manifest.directories {
+                    let node = load_recovery_directory(
+                        storage,
+                        keys,
+                        bucket,
+                        prefix,
+                        snapshot.snapshot_id,
+                        reference,
+                    )
+                    .await?;
+                    report.aliases_available += node.entries.len() as u64;
+                    catalog.import_recovery_directory(&node)?;
+                }
+                let missing = catalog.import_recovered_snapshot(snapshot)?;
+                if !snapshot.retained && !missing.is_empty() {
+                    report.warnings.push(format!(
+                        "non-retained snapshot {} is a namespace tombstone; some historical content is no longer present",
+                        snapshot.snapshot_id
+                    ));
+                }
+                report.snapshots_recovered += 1;
             }
-            catalog.set_snapshot_retained(snapshot.snapshot_id, snapshot.retained)?;
-            catalog.connection().execute(
-                "UPDATE snapshots SET committed_unix = ?2 WHERE snapshot_id = ?1",
-                rusqlite::params![snapshot.snapshot_id.to_string(), snapshot.committed_unix],
-            )?;
             imported.insert(snapshot.snapshot_id);
-            report.snapshots_recovered += 1;
-            report.aliases_available += manifest.entries.len() as u64;
         }
         pending = deferred;
         if pending.len() == before {
@@ -698,20 +1267,131 @@ pub fn import_remote_catalog(
             ));
         }
     }
-    catalog.integrity_check()?;
-    catalog.record_generation_id(
-        remote.generation_id,
-        Some(&pointer.object.bucket),
-        Some(&pointer.object.key),
-        &pointer.checksum,
-    )?;
-    if !report.missing_capsules.is_empty() {
-        report.warnings.push(
-            "logical recovery succeeded, but some packs lack an independent recovery capsule"
-                .into(),
-        );
+    finish_remote_import(catalog, remote, pointer, report)
+}
+
+pub fn prove_namespace_path(
+    catalog: &Catalog,
+    snapshot_id: Uuid,
+    path: &str,
+) -> Result<NamespaceProof> {
+    let snapshot = catalog.get_snapshot(snapshot_id)?;
+    let components = crate::catalog::validate_logical_path(path)?;
+    let mut current = snapshot.root_directory_id;
+    let mut steps = Vec::new();
+    for (index, component) in components.iter().enumerate() {
+        let directory = catalog.recovery_directory(current)?;
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| &entry.name == component)
+            .ok_or_else(|| Error::InvalidPath(path.into()))?;
+        if index + 1 < components.len() && entry.kind != EntryKind::Directory {
+            return Err(Error::InvalidPath(path.into()));
+        }
+        current = entry.reference;
+        steps.push(DirectoryProofStep {
+            directory,
+            target_name: component.clone(),
+        });
     }
-    Ok(report)
+    Ok(NamespaceProof {
+        snapshot_id,
+        root_directory_id: snapshot.root_directory_id,
+        path: components.join("/"),
+        steps,
+    })
+}
+
+pub async fn load_namespace_proof(
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    bucket: &str,
+    prefix: &str,
+    manifest: &SnapshotManifest,
+    path: &str,
+) -> Result<NamespaceProof> {
+    if manifest.directories.is_empty() {
+        return Err(Error::Unsupported(
+            "legacy flat manifests require hydration before path proofs".into(),
+        ));
+    }
+    let components = crate::catalog::validate_logical_path(path)?;
+    let references: BTreeMap<DirectoryId, &RecoveryDirectoryReference> = manifest
+        .directories
+        .iter()
+        .map(|reference| (reference.directory_id, reference))
+        .collect();
+    let mut current = manifest.snapshot.root_directory_id;
+    let mut steps = Vec::new();
+    for (index, component) in components.iter().enumerate() {
+        let reference = references
+            .get(&current)
+            .ok_or_else(|| Error::Integrity("path proof references a missing directory".into()))?;
+        let directory = load_recovery_directory(
+            storage,
+            keys,
+            bucket,
+            prefix,
+            manifest.snapshot.snapshot_id,
+            reference,
+        )
+        .await?;
+        let entry = directory
+            .entries
+            .iter()
+            .find(|entry| &entry.name == component)
+            .ok_or_else(|| Error::InvalidPath(path.into()))?;
+        if index + 1 < components.len() && entry.kind != EntryKind::Directory {
+            return Err(Error::InvalidPath(path.into()));
+        }
+        current = entry.reference;
+        steps.push(DirectoryProofStep {
+            directory,
+            target_name: component.clone(),
+        });
+    }
+    Ok(NamespaceProof {
+        snapshot_id: manifest.snapshot.snapshot_id,
+        root_directory_id: manifest.snapshot.root_directory_id,
+        path: components.join("/"),
+        steps,
+    })
+}
+
+pub fn verify_namespace_path_proof(proof: &NamespaceProof) -> Result<RecoveryDirectoryEntry> {
+    let components = crate::catalog::validate_logical_path(&proof.path)?;
+    if components.len() != proof.steps.len() || proof.steps.is_empty() {
+        return Err(Error::Integrity(
+            "namespace proof path length mismatch".into(),
+        ));
+    }
+    let mut expected_directory = proof.root_directory_id;
+    let mut target = None;
+    for (index, step) in proof.steps.iter().enumerate() {
+        if step.target_name != components[index]
+            || step.directory.directory_id != expected_directory
+        {
+            return Err(Error::Integrity(
+                "namespace proof hash chain mismatch".into(),
+            ));
+        }
+        Catalog::validate_recovery_directory(&step.directory)?;
+        let entry = step
+            .directory
+            .entries
+            .iter()
+            .find(|entry| entry.name == step.target_name)
+            .ok_or_else(|| Error::Integrity("namespace proof target is absent".into()))?;
+        if index + 1 < proof.steps.len() && entry.kind != EntryKind::Directory {
+            return Err(Error::Integrity(
+                "namespace proof traverses a non-directory".into(),
+            ));
+        }
+        expected_directory = entry.reference;
+        target = Some(entry.clone());
+    }
+    target.ok_or_else(|| Error::Integrity("namespace proof has no target".into()))
 }
 
 fn validate_remote_catalog(remote: &RemoteCatalog, vault_id: Uuid) -> Result<()> {
@@ -723,6 +1403,14 @@ fn validate_remote_catalog(remote: &RemoteCatalog, vault_id: Uuid) -> Result<()>
         return Err(Error::Integrity(
             "duplicate dataset in remote catalog".into(),
         ));
+    }
+    let mut profile_ids = BTreeSet::new();
+    for profile in &remote.dataset_profiles {
+        if !datasets.contains(&profile.dataset_id) || !profile_ids.insert(profile.dataset_id) {
+            return Err(Error::Integrity(
+                "dataset profile is duplicated or references an unknown dataset".into(),
+            ));
+        }
     }
     let snapshots: BTreeSet<Uuid> = remote
         .manifests
@@ -739,6 +1427,9 @@ fn validate_remote_catalog(remote: &RemoteCatalog, vault_id: Uuid) -> Result<()>
         return Err(Error::Integrity("duplicate pack in remote catalog".into()));
     }
     let mut contents = BTreeSet::new();
+    let mut ordinary_contents = BTreeSet::new();
+    let mut xl_present: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+    let mut xl_required: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
     for pack in &remote.packs {
         pack.object.validate()?;
         if pack.index.vault_id != vault_id
@@ -751,18 +1442,56 @@ fn validate_remote_catalog(remote: &RemoteCatalog, vault_id: Uuid) -> Result<()>
                 "empty archive pack in remote catalog".into(),
             ));
         }
-        for record in &pack.index.records {
-            if !contents.insert(record.content_id) {
-                return Err(Error::Integrity(format!(
-                    "content {} occurs in multiple physical packs",
-                    record.content_id
-                )));
+        if let Some(manifest) = &pack.index.xl_manifest {
+            if pack.index.records.len() != 1 || manifest.current()?.pack_id != pack.index.pack_id {
+                return Err(Error::Integrity("remote XL pack identity mismatch".into()));
+            }
+            manifest.validate_record(&pack.index.records[0])?;
+            if ordinary_contents.contains(&manifest.series_id) {
+                return Err(Error::Integrity(
+                    "content has both ordinary and XL physical records".into(),
+                ));
+            }
+            xl_present
+                .entry(manifest.series_id)
+                .or_default()
+                .insert(pack.index.pack_id);
+            xl_required.insert(
+                manifest.series_id,
+                manifest
+                    .required_packs
+                    .iter()
+                    .map(|reference| reference.pack_id)
+                    .collect(),
+            );
+            contents.insert(manifest.series_id);
+        } else {
+            for record in &pack.index.records {
+                if xl_present.contains_key(&record.content_id) {
+                    return Err(Error::Integrity(
+                        "content has both ordinary and XL physical records".into(),
+                    ));
+                }
+                ordinary_contents.insert(record.content_id);
+                if !contents.insert(record.content_id) {
+                    return Err(Error::Integrity(format!(
+                        "content {} occurs in multiple physical packs",
+                        record.content_id
+                    )));
+                }
             }
         }
         if let Some(capsule) = &pack.capsule
             && capsule.pack_id != pack.index.pack_id
         {
             return Err(Error::Integrity("capsule references the wrong pack".into()));
+        }
+    }
+    for (series, required) in xl_required {
+        if xl_present.get(&series) != Some(&required) {
+            return Err(Error::NotArchived(format!(
+                "XL series {series} is missing required packs"
+            )));
         }
     }
     for manifest in &remote.manifests {
@@ -864,6 +1593,7 @@ pub async fn rebuild_from_capsules(
                 total_compressed_bytes: capsule.total_compressed_bytes,
                 total_encrypted_bytes: capsule.total_encrypted_bytes,
                 pack_checksum: capsule.pack_checksum,
+                xl_manifest: capsule.xl_manifest.clone(),
             };
             let mut insert = PackInsert::verified(
                 capsule.object.bucket.clone(),
@@ -956,8 +1686,29 @@ pub async fn audit_packs(
     storage: &dyn ObjectStorage,
     keys: &Keyring,
 ) -> Result<PackAuditReport> {
+    audit_packs_impl(catalog, storage, keys, None).await
+}
+
+pub async fn audit_packs_for_dataset(
+    catalog: &Catalog,
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    dataset_id: Uuid,
+) -> Result<PackAuditReport> {
+    audit_packs_impl(catalog, storage, keys, Some(dataset_id)).await
+}
+
+async fn audit_packs_impl(
+    catalog: &Catalog,
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    dataset_id: Option<Uuid>,
+) -> Result<PackAuditReport> {
     let mut affected: BTreeMap<Uuid, Vec<AffectedFile>> = BTreeMap::new();
     for snapshot in catalog.list_retained_snapshots()? {
+        if dataset_id.is_some_and(|dataset| snapshot.dataset_id != dataset) {
+            continue;
+        }
         for entry in catalog.list_namespace(snapshot.root_directory_id, MAX_PATH_DEPTH)? {
             if entry.kind != EntryKind::File {
                 continue;
@@ -985,6 +1736,9 @@ pub async fn audit_packs(
         checks_are_metadata_only: true,
     };
     for pack in catalog.list_packs()? {
+        if dataset_id.is_some_and(|dataset| pack.dataset_id != Some(dataset)) {
+            continue;
+        }
         let intentionally_deleted: Option<i64> = catalog
             .connection()
             .query_row(

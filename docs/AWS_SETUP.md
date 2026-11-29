@@ -71,7 +71,7 @@ Live Price List retrieval additionally requires:
 }
 ```
 
-The Price List API endpoint Region is not the product Region. GlacierPack queries `AmazonS3` with a `regionCode` filter and uses the standard AWS credential provider chain.
+The Price List API endpoint Region is not the product Region. GlacierFS queries `AmazonS3` with a `regionCode` filter and uses the standard AWS credential provider chain.
 
 ## Versioning and deletion
 
@@ -87,7 +87,7 @@ Annotations are broadly available in commercial, GovCloud, and China Regions, bu
 
 Annotations can be overwritten or deleted independently of object versions. Deletion is permanent and annotation history is not independently versioned. Therefore annotations and annotation tables are optional discovery/audit aids only. Encrypted sidecar capsules and embedded pack indexes remain mandatory recovery paths.
 
-The selected AWS SDK module currently exposes no annotation implementation in GlacierPack, and the storage trait returns an honest unsupported error rather than emulating success.
+The selected AWS SDK module currently exposes no annotation implementation in GlacierFS, and the storage trait returns an honest unsupported error rather than emulating success.
 
 ## Official references
 

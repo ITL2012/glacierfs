@@ -7,9 +7,44 @@ use tempfile::TempDir;
 const PASSPHRASE: &str = "correct horse battery staple";
 
 fn run(home: &Path, store: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_glacierpack"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_glacierfs"));
     command
         .env("GLACIERPACK_RECOVERY_PASSPHRASE", PASSPHRASE)
+        .arg("--config")
+        .arg(home.join("config.toml"))
+        .arg("--local-store")
+        .arg(store)
+        .arg("--json")
+        .args(args);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "command {args:?} failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn schema_output(home: &Path, store: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_glacierfs"));
+    command
+        .env("GLACIERPACK_RECOVERY_PASSPHRASE", PASSPHRASE)
+        .arg("--config")
+        .arg(home.join("config.toml"))
+        .arg("--local-store")
+        .arg(store)
+        .arg("--json")
+        .arg("--status-schema")
+        .args(args);
+    command.output().unwrap()
+}
+
+fn run_new_env(home: &Path, store: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_glacierfs"));
+    command
+        .env("GLACIERFS_RECOVERY_PASSPHRASE", PASSPHRASE)
+        .env_remove("GLACIERPACK_RECOVERY_PASSPHRASE")
         .arg("--config")
         .arg(home.join("config.toml"))
         .arg("--local-store")
@@ -123,6 +158,224 @@ fn binary_backup_restore_and_clean_catalog_rebuild() {
     assert_eq!(recovery["snapshots_recovered"], 1);
     let found_after = json(run(&home, &store, &["find", "report", "--dataset", "docs"]));
     assert_eq!(found_after[0]["path"], "documents/report.txt");
+}
+
+#[test]
+fn binary_recovery_drill_is_explicitly_local_only() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("vault");
+    let store = root.path().join("unused-store");
+    run(
+        &home,
+        &store,
+        &[
+            "init",
+            "--home",
+            path_text(&home),
+            "--archive-bucket",
+            "archive",
+            "--cache-bucket",
+            "cache",
+            "--catalog-bucket",
+            "catalog",
+        ],
+    );
+    let report = json(run(
+        &home,
+        &store,
+        &["recovery-drill", path_text(&root.path().join("drill"))],
+    ));
+    assert_eq!(report["live_aws_executed"], false);
+    assert_eq!(report["all_acceptance_criteria_met"], true);
+    assert_eq!(report["scenarios"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn binary_new_environment_names_and_gcp_objects_are_supported() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("vault");
+    let store = root.path().join("objects");
+    let source = root.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file.txt"), b"new environment").unwrap();
+    run_new_env(
+        &home,
+        &store,
+        &[
+            "init",
+            "--home",
+            path_text(&home),
+            "--archive-bucket",
+            "archive",
+            "--cache-bucket",
+            "cache",
+            "--catalog-bucket",
+            "catalog",
+        ],
+    );
+    run_new_env(
+        &home,
+        &store,
+        &["backup", path_text(&source), "--dataset", "docs"],
+    );
+    let audit = json(run_new_env(&home, &store, &["pack-audit"]));
+    let pack_id = audit["packs"][0]["pack_id"].as_str().unwrap().to_string();
+    let inspection = json(run_new_env(&home, &store, &["pack-inspect", &pack_id]));
+    assert!(
+        inspection["pack"]["object_key"]
+            .as_str()
+            .unwrap()
+            .ends_with(".gcp")
+    );
+}
+
+#[test]
+fn binary_status_schema_wraps_reports_and_normalizes_errors() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("vault");
+    let store = root.path().join("objects");
+    let source = root.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file.txt"), b"status").unwrap();
+    run(
+        &home,
+        &store,
+        &[
+            "init",
+            "--home",
+            path_text(&home),
+            "--archive-bucket",
+            "archive",
+            "--cache-bucket",
+            "cache",
+            "--catalog-bucket",
+            "catalog",
+        ],
+    );
+    let output = schema_output(
+        &home,
+        &store,
+        &["backup", path_text(&source), "--dataset", "docs"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json(output);
+    assert_eq!(report["schema_version"], 1);
+    assert!(report["generated_at_unix"].is_number());
+    assert_eq!(report["data"]["durability"], "archived-and-verified");
+    assert!(report["data"]["stage_timestamps"]["catalog_published_unix"].is_number());
+
+    let explanation = json(run(
+        &home,
+        &store,
+        &["config-explain", path_text(&source), "--dataset", "docs"],
+    ));
+    assert_eq!(explanation["schema_version"], 1);
+    assert_eq!(explanation["selected_files"], 1);
+    assert_eq!(
+        explanation["resolved_config_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(explanation["retention"]["deletion_is_automatic"], false);
+    assert_eq!(explanation["deletion"]["physical_deletion_executed"], false);
+
+    let failure = schema_output(
+        &home,
+        &store,
+        &["restore-plan", "00000000-0000-0000-0000-000000000000"],
+    );
+    assert!(!failure.status.success());
+    let error: Value = serde_json::from_slice(&failure.stderr).unwrap();
+    assert_eq!(error["schema_version"], 1);
+    assert!(error["error"]["code"].is_string());
+    assert!(error["error"]["message"].is_string());
+}
+
+#[test]
+fn binary_dataset_profile_and_retention_plan_do_not_delete_history() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("vault");
+    let store = root.path().join("objects");
+    let source = root.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file.txt"), b"first").unwrap();
+    run(
+        &home,
+        &store,
+        &[
+            "init",
+            "--home",
+            path_text(&home),
+            "--archive-bucket",
+            "archive",
+            "--cache-bucket",
+            "cache",
+            "--catalog-bucket",
+            "catalog",
+        ],
+    );
+    run(
+        &home,
+        &store,
+        &["backup", path_text(&source), "--dataset", "docs"],
+    );
+    fs::write(source.join("file.txt"), b"second").unwrap();
+    run(
+        &home,
+        &store,
+        &["backup", path_text(&source), "--dataset", "docs"],
+    );
+    let profile = root.path().join("profile.json");
+    fs::write(
+        &profile,
+        b"{\"maximum_snapshots\":1,\"cache_pinning\":true}",
+    )
+    .unwrap();
+    let applied = json(run(
+        &home,
+        &store,
+        &["dataset-profile", "docs", "--profile", path_text(&profile)],
+    ));
+    assert_eq!(applied["resolved"]["retention"]["maximum_snapshots"], 1);
+    let plan = json(run(&home, &store, &["retention-plan", "--dataset", "docs"]));
+    assert_eq!(plan[0]["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(plan[0]["deletion_is_automatic"], false);
+    let snapshots = json(run(&home, &store, &["snapshots", "--dataset", "docs"]));
+    assert_eq!(snapshots.as_array().unwrap().len(), 2);
+    run(&home, &store, &["dataset-profile", "docs", "--clear"]);
+    let inherited = json(run(&home, &store, &["dataset-profile", "docs"]));
+    assert!(inherited["resolved"]["retention"]["maximum_snapshots"].is_null());
+}
+
+#[test]
+fn binary_benchmark_runs_standalone_with_local_metrics() {
+    let root = TempDir::new().unwrap();
+    let report = json(run(
+        &root.path().join("unused-home"),
+        &root.path().join("unused-store"),
+        &[
+            "benchmark",
+            path_text(&root.path().join("bench")),
+            "--profile",
+            "tiny-files",
+            "--files",
+            "2",
+            "--file-size",
+            "1024",
+            "--restore-samples",
+            "1",
+        ],
+    ));
+    assert_eq!(report.as_array().unwrap().len(), 1);
+    assert_eq!(report[0]["live_aws_executed"], false);
+    assert_eq!(report[0]["dataset"]["files"], 2);
+    assert!(report[0]["backup"]["requests"].as_u64().unwrap() > 0);
 }
 
 #[test]
