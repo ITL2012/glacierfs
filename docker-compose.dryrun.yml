@@ -41,6 +41,15 @@ services:
             > /reports/init.json 2> /reports/init-error.log
           echo "OBSERVATION_INIT_OK"
         fi
+        sed -i \
+          -e 's/^hot_cache_enabled = true$/hot_cache_enabled = false/' \
+          -e 's/^hash_workers = 0$/hash_workers = 1/' \
+          -e 's/^hot_upload_concurrency = 4$/hot_upload_concurrency = 1/' \
+          -e 's/^adaptive_io = false$/adaptive_io = true/' \
+          /var/lib/glacierfs/config.toml
+        if ! grep -q '^source_read_limit_bytes_per_second' /var/lib/glacierfs/config.toml; then
+          sed -i '/^\[performance\]/a source_read_limit_bytes_per_second = 33554432\nscratch_write_limit_bytes_per_second = 67108864' /var/lib/glacierfs/config.toml
+        fi
     restart: "no"
 
   dryrun:
