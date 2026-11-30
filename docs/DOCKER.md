@@ -69,8 +69,8 @@ The image contains `fuse3`. `glacierfs unmount` tries `fusermount3` before `fuse
 `docker-compose.observe.yml` runs a one-shot, disposable-fixture validation with no real source mount. The source fixture is read-only image content, the container root filesystem is read-only, all capabilities are dropped, and networking is disabled. Writes are confined to the `observe_reports` and `observe_scratch` named volumes. Each run profiles and exactly plans the fixture, then runs every built-in local backup/restore benchmark profile with a unique report directory.
 
 ```sh
-docker compose -f docker-compose.observe.yml up --build \
+docker compose -f docker-compose.observe.yml up \
   --abort-on-container-exit --exit-code-from smoke
 ```
 
-A successful container prints `OBSERVATION_SMOKE_OK`. The stack intentionally exits rather than starting an incomplete month-long scheduler. Do not use `down -v`; the report volume is the smoke-run evidence. For Portainer, deploy the public Git repository with `docker-compose.observe.yml` as the Compose path and no AWS environment variables. The real observation scheduler and production source mount must remain separate from this smoke stack.
+A successful container prints `OBSERVATION_SMOKE_OK`. The stack intentionally exits rather than starting an incomplete month-long scheduler. Do not use `down -v`; the report volume is the smoke-run evidence. The default image is the public `ghcr.io/itl2012/glacierfs:latest`; set `GLACIERFS_IMAGE` to a commit-specific `ghcr.io/itl2012/glacierfs:sha-…` tag in Portainer. No AWS environment variables are needed. The real observation scheduler and production source mount must remain separate from this smoke stack.

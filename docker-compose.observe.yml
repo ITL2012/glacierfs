@@ -2,10 +2,7 @@ name: glacierfs-observe-smoke
 
 services:
   smoke:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: glacierfs:observe-local
+    image: ${GLACIERFS_IMAGE:-ghcr.io/itl2012/glacierfs:latest}
     read_only: true
     cap_drop:
       - ALL
