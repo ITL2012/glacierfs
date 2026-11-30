@@ -1,0 +1,74 @@
+name: glacierfs-dryrun
+
+x-observe: &observe
+  image: ${GLACIERFS_IMAGE:-ghcr.io/itl2012/glacierfs:latest}
+  user: "${GLACIERFS_UID:-10001}:${GLACIERFS_GID:-10001}"
+  read_only: true
+  cap_drop:
+    - ALL
+  network_mode: none
+  cpus: 2.0
+  mem_limit: 6g
+  pids_limit: 512
+  environment:
+    GLACIERFS_CONFIG: /var/lib/glacierfs/config.toml
+    TMPDIR: /scratch/tmp
+  tmpfs:
+    - /tmp:size=256m,mode=1777
+  volumes:
+    - ${GLACIERFS_OBSERVE_HOME}:/var/lib/glacierfs:rw
+    - ${GLACIERFS_SOURCE}:/data:ro
+    - ${GLACIERFS_SELECTION}:/selection:ro
+    - ${GLACIERFS_SIMULATION}:/simulation:rw
+    - ${GLACIERFS_REPORTS}:/reports:rw
+    - ${GLACIERFS_SCRATCH}:/scratch:rw
+    - ${GLACIERFS_PASSPHRASE_FILE}:/run/secrets/recovery-passphrase:ro
+
+services:
+  init:
+    <<: *observe
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        mkdir -p /reports /scratch/tmp
+        if [ -f /var/lib/glacierfs/config.toml ]; then
+          echo "OBSERVATION_INIT_REUSE"
+        else
+          glacierfs --passphrase-file /run/secrets/recovery-passphrase \
+            init --home /var/lib/glacierfs \
+            --archive-bucket archive --cache-bucket cache --catalog-bucket catalog \
+            > /reports/init.json 2> /reports/init-error.log
+          echo "OBSERVATION_INIT_OK"
+        fi
+    restart: "no"
+
+  dryrun:
+    <<: *observe
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        run_id="$${GLACIERFS_RUN_ID:-$$(date -u +%Y%m%dT%H%M%SZ)}"
+        mkdir -p "/reports/$$run_id" /scratch/tmp
+        echo "OBSERVATION_RUN_ID=$$run_id"
+        if glacierfs --passphrase-file /run/secrets/recovery-passphrase \
+          --local-store /simulation/objects \
+          --journal "/reports/$$run_id/journal.jsonl" \
+          --json --status-events \
+          backup /data --dataset observation \
+          --include-list /selection/critical.txt \
+          --include-list /selection/high.txt \
+          --include-list /selection/red.txt \
+          --include-list /selection/yellow.txt \
+          > "/reports/$$run_id/backup.json" 2> "/reports/$$run_id/stderr.log"; then
+          echo "DRYRUN_BACKUP_OK run=$$run_id"
+        else
+          status="$$?"
+          echo "DRYRUN_BACKUP_FAILED run=$$run_id status=$$status"
+          exit "$$status"
+        fi
+    restart: "no"

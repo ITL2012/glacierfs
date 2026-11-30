@@ -16,6 +16,7 @@ pub mod explain;
 pub mod fuse;
 pub mod integrity;
 pub mod io_control;
+pub mod journal;
 pub mod keys;
 pub mod measurement;
 pub mod model;

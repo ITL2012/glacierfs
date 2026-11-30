@@ -35,6 +35,10 @@ pub struct Cli {
         default_value = "GLACIERFS_RECOVERY_PASSPHRASE"
     )]
     pub passphrase_env: String,
+    #[arg(long, global = true, env = "GLACIERFS_RECOVERY_PASSPHRASE_FILE")]
+    pub passphrase_file: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub journal: Option<PathBuf>,
     /// Explicitly test-only filesystem object store; never an S3 durability target.
     #[arg(long, global = true)]
     pub local_store: Option<PathBuf>,
@@ -1224,6 +1228,23 @@ fn local_catalog_key(keys: &keys::Keyring) -> [u8; 32] {
 }
 
 fn recovery_passphrase(cli: &Cli) -> Result<Zeroizing<String>> {
+    if let Some(path) = &cli.passphrase_file {
+        let metadata = std::fs::metadata(path).map_err(|e| Error::io(path, e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(Error::UnsafeOperation(format!(
+                    "passphrase file {} is accessible by group or other users",
+                    path.display()
+                )));
+            }
+        }
+        let value = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        return Ok(Zeroizing::new(
+            value.trim_end_matches(['\r', '\n']).to_string(),
+        ));
+    }
     let requested = if cli.passphrase_env == "GLACIERFS_RECOVERY_PASSPHRASE" {
         std::env::var("GLACIERPACK_PASSPHRASE_ENV").unwrap_or_else(|_| cli.passphrase_env.clone())
     } else {
@@ -1311,11 +1332,23 @@ async fn open_context(cli: &Cli) -> Result<Context> {
     )?;
     let (storage, backend): (Arc<dyn storage::ObjectStorage>, storage::BackendKind) =
         if let Some(root) = &cli.local_store {
-            (
-                Arc::new(storage::LocalStorage::open(root)?),
-                storage::BackendKind::Local,
-            )
+            let local = storage::LocalStorage::open(root)?;
+            let storage: Arc<dyn storage::ObjectStorage> = if let Some(path) = &cli.journal {
+                Arc::new(crate::journal::JournalStorage::new(
+                    local,
+                    crate::journal::ActionJournal::create(path)?,
+                ))
+            } else {
+                Arc::new(local)
+            };
+            let backend = storage.kind();
+            (storage, backend)
         } else {
+            if cli.journal.is_some() {
+                return Err(Error::UnsafeOperation(
+                    "--journal requires --local-store; refusing to construct an AWS backend".into(),
+                ));
+            }
             #[cfg(feature = "aws")]
             {
                 let s3 = storage::S3Storage::from_config(&config).await?;

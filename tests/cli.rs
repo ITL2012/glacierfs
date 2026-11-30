@@ -410,3 +410,80 @@ fn binary_profile_and_optimize_do_not_upload() {
     assert!(optimized["cheapest_candidate"].is_null());
     assert!(!store.exists());
 }
+
+#[test]
+fn binary_passphrase_file_and_local_journal_enforce_safety_boundaries() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("vault");
+    let store = root.path().join("objects");
+    let source = root.path().join("source");
+    let secret = root.path().join("recovery.pass");
+    let journal = root.path().join("journal.jsonl");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file.txt"), b"passphrase file backup").unwrap();
+    fs::write(&secret, format!("{PASSPHRASE}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let command = |args: &[&str], use_store: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_glacierfs"));
+        command
+            .env_remove("GLACIERFS_RECOVERY_PASSPHRASE")
+            .env_remove("GLACIERPACK_RECOVERY_PASSPHRASE")
+            .arg("--passphrase-file")
+            .arg(&secret)
+            .arg("--config")
+            .arg(home.join("config.toml"))
+            .arg("--json");
+        if use_store {
+            command.arg("--local-store").arg(&store);
+        }
+        command.args(args).output().unwrap()
+    };
+    let initialized = command(
+        &[
+            "init",
+            "--home",
+            path_text(&home),
+            "--archive-bucket",
+            "archive",
+            "--cache-bucket",
+            "cache",
+            "--catalog-bucket",
+            "catalog",
+        ],
+        true,
+    );
+    assert!(initialized.status.success());
+    let backup = command(
+        &[
+            "--journal",
+            path_text(&journal),
+            "backup",
+            path_text(&source),
+            "--dataset",
+            "docs",
+        ],
+        true,
+    );
+    assert!(backup.status.success());
+    let raw = fs::read_to_string(&journal).unwrap();
+    assert!(raw.contains("put-file"));
+    assert!(!raw.contains(path_text(&source)));
+    let refused = command(&["--journal", path_text(&journal), "snapshots"], false);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refusing to construct an AWS backend")
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        let insecure = command(&["snapshots"], true);
+        assert!(!insecure.status.success());
+        assert!(String::from_utf8_lossy(&insecure.stderr).contains("group or other users"));
+    }
+}

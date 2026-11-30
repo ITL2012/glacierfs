@@ -1,6 +1,6 @@
 # Operations guide
 
-All commands support `--json`. Global options select `--config`, `--recovery-bundle`, and `--passphrase-env`. The default passphrase variable is `GLACIERFS_RECOVERY_PASSPHRASE`; legacy `GLACIERPACK_*` variables and an existing `.glacierpack` home are accepted as fallbacks. Secrets are not accepted as command-line values. `--local-store PATH` selects an explicitly test-only object store and is never a production durability target.
+All commands support `--json`. Global options select `--config`, `--recovery-bundle`, and `--passphrase-env`. The default passphrase variable is `GLACIERFS_RECOVERY_PASSPHRASE`; legacy `GLACIERPACK_*` variables and an existing `.glacierpack` home are accepted as fallbacks. Secrets are not accepted as command-line values. `--passphrase-file PATH` instead reads the passphrase from a file that must not be accessible by group or other users on Unix; it takes precedence over environment variables. `--local-store PATH` selects an explicitly test-only object store and is never a production durability target. `--journal PATH` requires `--local-store` and refuses to construct an AWS backend.
 
 ## Initialize, profile, and packet planning
 
@@ -22,6 +22,22 @@ All commands support `--json`. Global options select `--config`, `--recovery-bun
 - `glacierfs dedup-audit [--snapshot UUID | --dataset NAME]`: compares logical files, unique contents, aliases, and required packs.
 
 A changed file creates a new physical record in a new pack. A rename or metadata-only change reuses the existing content location. Old packs remain immutable and historical snapshots retain their original namespace.
+
+## Local dry-run and action journal
+
+Use a unique journal path for each run:
+
+```sh
+glacierfs --local-store /simulation/objects \
+  --journal /reports/run-001.jsonl \
+  backup /data --dataset observation \
+  --include-list /selection/critical.txt \
+  --include-list /selection/red.txt
+```
+
+The journal is create-new JSONL with mode `0600` on Unix and flushes every event. It records contiguous run/sequence IDs, timestamps/durations, object-store operations, intended multipart create/part/complete and verification requests, bytes/ranges, outcomes, and stable error codes. Parent actions and billable child requests are distinguished to avoid double counting. Local file paths, source data, annotation payloads, and secrets are not logged. Delete and annotation-write attempts are recorded as suppressed rather than executed. A journaling failure stops the operation rather than leaving an incomplete audit trail.
+
+Simulation objects and their catalog are not production backups. A later AWS cutover must initialize a fresh production vault and prove current source content again; archived flags in a simulation catalog must never suppress real uploads. The current dry-run stack is a resumable one-shot workflow, not the complete month-long scheduler.
 
 ## XL multi-pack files
 
