@@ -15,9 +15,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates fuse3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /var/lib/glacierfs glacierfs \
-    && mkdir -p /var/lib/glacierfs /data /reports \
-    && chown -R glacierfs:glacierfs /var/lib/glacierfs /reports
+    && mkdir -p /var/lib/glacierfs /data /reports /scratch \
+    && chown -R glacierfs:glacierfs /var/lib/glacierfs /reports /scratch
 COPY --from=build /build/target/release/glacierfs /usr/local/bin/glacierfs
+COPY tests/fixtures/observe /fixture
 USER glacierfs
 WORKDIR /var/lib/glacierfs
 ENV GLACIERPACK_CONFIG=/var/lib/glacierfs/config.toml

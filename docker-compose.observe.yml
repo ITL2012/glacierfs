@@ -1,0 +1,39 @@
+name: glacierfs-observe-smoke
+
+services:
+  smoke:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: glacierfs:observe-local
+    read_only: true
+    cap_drop:
+      - ALL
+    network_mode: none
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 256
+    environment:
+      TMPDIR: /scratch/tmp
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    volumes:
+      - observe_reports:/reports:rw
+      - observe_scratch:/scratch:rw
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        run_id="$$(date -u +%Y%m%dT%H%M%SZ)"
+        mkdir -p "/reports/$$run_id" /scratch/tmp
+        echo "OBSERVATION_RUN_ID=$$run_id"
+        glacierfs profile /fixture --output "/reports/$$run_id/profile.json"
+        glacierfs packet-plan /fixture --exact --output "/reports/$$run_id/packet-plan.json"
+        glacierfs benchmark "/scratch/benchmark-$$run_id" --profile all --output "/reports/$$run_id/benchmark.json"
+        echo "OBSERVATION_SMOKE_OK run=$$run_id source=image-fixture network=disabled rootfs=read-only"
+    restart: "no"
+
+volumes:
+  observe_reports:
+  observe_scratch:

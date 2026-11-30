@@ -1,0 +1,4 @@
+GlacierFS observation fixture alpha.
+This disposable file verifies duplicate detection and streaming compression.
+GlacierFS observation fixture alpha.
+This disposable file verifies duplicate detection and streaming compression.

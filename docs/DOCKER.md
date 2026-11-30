@@ -15,7 +15,7 @@ No Docker/Podman runtime is installed on the development host used for this impl
 Use a persistent vault directory and mount source data read-only:
 
 ```sh
-mkdir -p .glacierfs reports data
+mkdir -p .glacierfs/scratch .glacierfs-scratch reports data
 export GLACIERFS_RECOVERY_PASSPHRASE='your-long-recovery-passphrase'
 
 docker run --rm \
@@ -30,6 +30,7 @@ docker run --rm \
 
 docker run --rm \
   -v "$PWD/.glacierfs:/var/lib/glacierfs:ro" \
+  -v "$PWD/.glacierfs-scratch:/var/lib/glacierfs/scratch:rw" \
   -v "$PWD/data:/data:ro" \
   -v "$PWD/reports:/reports" \
   glacierfs:local packet-plan /data --exact \
@@ -62,3 +63,14 @@ docker run --rm -it \
 Container mount propagation and user-namespace policy are host-specific. Do not weaken host security merely to avoid configuring them correctly. The current adapter is read-only; writable COW is not claimed.
 
 The image contains `fuse3`. `glacierfs unmount` tries `fusermount3` before `fusermount` for compatibility. CPU, temporary-disk, and network parallelism are configured through `[performance]` in the vault's TOML file; container resource limits should be coordinated with those worker settings.
+
+## Isolated observation smoke stack
+
+`docker-compose.observe.yml` runs a one-shot, disposable-fixture validation with no real source mount. The source fixture is read-only image content, the container root filesystem is read-only, all capabilities are dropped, and networking is disabled. Writes are confined to the `observe_reports` and `observe_scratch` named volumes. Each run profiles and exactly plans the fixture, then runs every built-in local backup/restore benchmark profile with a unique report directory.
+
+```sh
+docker compose -f docker-compose.observe.yml up --build \
+  --abort-on-container-exit --exit-code-from smoke
+```
+
+A successful container prints `OBSERVATION_SMOKE_OK`. The stack intentionally exits rather than starting an incomplete month-long scheduler. Do not use `down -v`; the report volume is the smoke-run evidence. For Portainer, deploy the public Git repository with `docker-compose.observe.yml` as the Compose path and no AWS environment variables. The real observation scheduler and production source mount must remain separate from this smoke stack.
