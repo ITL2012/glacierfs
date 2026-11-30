@@ -17,9 +17,8 @@ services:
     volumes:
       - observe_reports:/reports:rw
       - observe_scratch:/scratch:rw
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - /bin/sh
-      - -c
       - |
         set -eu
         run_id="$$(date -u +%Y%m%dT%H%M%SZ)"
