@@ -8,7 +8,7 @@ The multi-stage `Dockerfile` runs the full test suite on Linux, builds the relea
 docker build -t glacierfs:local .
 ```
 
-No Docker/Podman runtime is installed on the development host used for this implementation, so this image definition is not claimed to have been built here. The normal Rust tests and release build are run directly on the host.
+The development host has no local Docker/Podman runtime. The image was subsequently built through GitHub Actions and the isolated smoke stack was deployed and verified on an x86_64 TrueNAS host through Portainer. This was disposable-fixture evidence, not a production-source or live-AWS deployment.
 
 ## Initialize and plan
 
@@ -74,3 +74,5 @@ docker compose -f docker-compose.observe.yml up \
 ```
 
 A successful container prints `OBSERVATION_SMOKE_OK`. The stack intentionally exits rather than starting an incomplete month-long scheduler. Do not use `down -v`; the report volume is the smoke-run evidence. The default image is the public `ghcr.io/itl2012/glacierfs:latest`; set `GLACIERFS_IMAGE` to a commit-specific `ghcr.io/itl2012/glacierfs:sha-…` tag in Portainer. No AWS environment variables are needed. The real observation scheduler and production source mount must remain separate from this smoke stack.
+
+The verified smoke run indexed 3 fixture files with 2 unique contents, produced 1 pack with `uploaded_bytes: 0`, completed every built-in benchmark, and was independently inspected through a read-only, network-disabled report container. Both containers exited 0 with a read-only root filesystem.

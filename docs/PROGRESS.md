@@ -59,7 +59,7 @@ This report tracks verified implementation status. Unchecked items are not claim
 
 - [x] `packet-plan` supports full filesystem indexing, deduplication, shared type/size and sampled-SimHash ordering, per-pack metrics, and exact temporary encrypted builds without upload.
 - [x] Conservative Decider / importance-scanner manifests drive both backup and planning, with source/capacity/class/path validation and explicit skipped-file/byte metrics.
-- [x] Multi-stage non-root Docker packaging, ignore rules, Compose convenience configuration, and FUSE documentation added. No Docker runtime is installed here, so the image is not claimed built.
+- [x] Multi-stage non-root Docker packaging, ignore rules, Compose convenience configuration, and FUSE documentation added. The image was built through GitHub Actions and an isolated read-only/no-network smoke stack completed successfully through Portainer on x86_64 TrueNAS. Real source data and live AWS were not exercised.
 - [x] Opt-in same-pack dictionary compression uses authenticated earlier-record references, measured size selection, bounded base dictionaries, catalog/compaction persistence, and dependent range restoration. Three dictionary integration tests pass alongside the full suite.
 
 ## Customization and large-dataset scaling
