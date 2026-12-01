@@ -79,16 +79,16 @@ The verified smoke run indexed 3 fixture files with 2 unique contents, produced 
 
 ## Real-source dry-run stack
 
-`docker-compose.dryrun.yml` initializes or reuses a separate observation vault, then runs the real backup path against local simulation storage. It mounts source and selection files read-only, disables networking, drops capabilities, uses a read-only root filesystem, and confines writes to the observation vault, simulation, reports, and scratch directories. Each run writes a unique JSONL action journal and private backup report. No AWS credentials are required or accepted by this stack.
+`docker-compose.dryrun.yml` initializes or reuses observation-only configuration, then runs estimated `packet-plan` against an exact-path Decider manifest. It hashes selected files and computes duplicate/layout measurements without constructing or encrypting pack bodies. Source and selection files are read-only, networking is disabled, capabilities are dropped, the root filesystem is read-only, and writes are confined to the observation vault, reports, and scratch directories. No simulation-storage mount, AWS credentials, or `--exact` flag is present. Each run writes a private packet-plan report and logs only sanitized status markers to Portainer.
 
 Set these Portainer environment values locally; do not commit their actual paths or secrets:
 
 - `GLACIERFS_IMAGE`: a commit-pinned image such as `ghcr.io/itl2012/glacierfs:sha-…`.
 - `GLACIERFS_UID` and `GLACIERFS_GID`: numeric IDs owning only the agent-created observation files.
 - `GLACIERFS_SOURCE`: the real source directory, mounted at `/data:ro`.
-- `GLACIERFS_SELECTION`: the directory containing `critical.txt`, `high.txt`, `red.txt`, and `yellow.txt`, mounted at `/selection:ro`. Each file documents why its paths were selected.
-- `GLACIERFS_OBSERVE_HOME`: the separate observation vault, mounted read-write.
-- `GLACIERFS_SIMULATION`, `GLACIERFS_REPORTS`, and `GLACIERFS_SCRATCH`: agent-owned writable directories for local objects, reports/journals, and temporary packs.
+- `GLACIERFS_SELECTION`: the directory containing `selection-manifest.json` and the provenance files `critical.txt`, `high.txt`, `red.txt`, and `yellow.txt`, mounted at `/selection:ro`. Each text file documents why its paths were selected; the manifest uses exact path prefixes rather than glob expansion.
+- `GLACIERFS_OBSERVE_HOME`: the separate observation configuration directory, mounted read-write.
+- `GLACIERFS_REPORTS` and `GLACIERFS_SCRATCH`: agent-owned writable directories for reports and temporary measurements. No pack simulation directory is mounted.
 - `GLACIERFS_PASSPHRASE_FILE`: a mode-`0600` observation-only passphrase file, mounted read-only. Use a unique secret for this vault, not a production passphrase.
 - Optional `GLACIERFS_RUN_ID`: a new identifier for each attempt. If omitted, the container generates a UTC timestamp.
 
