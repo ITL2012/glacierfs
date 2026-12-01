@@ -73,6 +73,7 @@ services:
           --include-list /selection/high.txt \
           --include-list /selection/red.txt \
           --include-list /selection/yellow.txt \
+          --exclude .glacierfs-observe \
           > "/reports/$$run_id/backup.json" 2> "/reports/$$run_id/stderr.log"; then
           echo "DRYRUN_BACKUP_OK run=$$run_id"
         else
