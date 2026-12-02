@@ -84,7 +84,7 @@ The verified smoke run indexed 3 fixture files with 2 unique contents, produced 
 Set these Portainer environment values locally; do not commit their actual paths or secrets:
 
 - `GLACIERFS_IMAGE`: a commit-pinned image such as `ghcr.io/itl2012/glacierfs:sha-…`.
-- `GLACIERFS_UID` and `GLACIERFS_GID`: numeric IDs owning only the agent-created observation files.
+- `GLACIERFS_UID` and `GLACIERFS_GID`: numeric IDs owning only the agent-created observation files. If restricted source files must be read, an explicitly approved root read-only profile uses `0:0` with only `DAC_READ_SEARCH`; never substitute `DAC_OVERRIDE` or make the source writable.
 - `GLACIERFS_SOURCE`: the real source directory, mounted at `/data:ro`.
 - `GLACIERFS_SELECTION`: the directory containing `selection-manifest.json` and the provenance files `critical.txt`, `high.txt`, `red.txt`, and `yellow.txt`, mounted at `/selection:ro`. Each text file documents why its paths were selected; the manifest uses exact path prefixes rather than glob expansion.
 - `GLACIERFS_OBSERVE_HOME`: the separate observation configuration directory, mounted read-write.
