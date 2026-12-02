@@ -46,6 +46,7 @@ services:
         sed -i \
           -e 's/^hot_cache_enabled = true$/hot_cache_enabled = false/' \
           -e 's/^hash_workers = [0-9][0-9]*$/hash_workers = 2/' \
+          -e 's/^minimum_io_workers = [0-9][0-9]*$/minimum_io_workers = 2/' \
           -e 's/^hot_upload_concurrency = 4$/hot_upload_concurrency = 1/' \
           -e 's/^adaptive_io = false$/adaptive_io = true/' \
           -e 's/^scan_reuse_enabled = false$/scan_reuse_enabled = true/' \
