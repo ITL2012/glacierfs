@@ -14,6 +14,7 @@ x-observe: &observe
   pids_limit: 512
   environment:
     GLACIERFS_CONFIG: /var/lib/glacierfs/config.toml
+    GLACIERFS_RUN_ID: ${GLACIERFS_RUN_ID:-}
     TMPDIR: /scratch/tmp
   tmpfs:
     - /tmp:size=256m,mode=1777
@@ -67,7 +68,8 @@ services:
         run_id="$${GLACIERFS_RUN_ID:-$$(date -u +%Y%m%dT%H%M%SZ)}"
         mkdir -p "/reports/$$run_id" /scratch/tmp
         echo "OBSERVATION_RUN_ID=$$run_id"
-        if glacierfs --json packet-plan /data \
+        if glacierfs --passphrase-file /run/secrets/recovery-passphrase \
+          --json packet-plan /data \
           --decider-manifest /selection/selection-manifest.json \
           --similarity type-and-size \
           --progress-file "/reports/$$run_id/progress.json" \
