@@ -39,6 +39,8 @@ pub struct Cli {
     pub passphrase_file: Option<PathBuf>,
     #[arg(long, global = true)]
     pub journal: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub progress_file: Option<PathBuf>,
     /// Explicitly test-only filesystem object store; never an S3 durability target.
     #[arg(long, global = true)]
     pub local_store: Option<PathBuf>,
@@ -381,13 +383,35 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             options.max_pack_size = max_size.unwrap_or(options.max_pack_size);
             options.similarity_policy = crate::model::SimilarityPolicy::parse(similarity)?;
             options.dictionary_enabled |= *dictionary;
+            options.progress_file = cli.progress_file.clone();
             if *exact {
                 options.accuracy = crate::planner::PlanAccuracy::ExactTemporaryBuild;
             }
             let selection = load_selection_args(selection)?;
-            let report =
-                crate::planner::plan_packets_with_selection(&config, path, &options, &selection)?;
+            let catalog = optional_plan_catalog(&cli, &config)?;
+            let report = crate::planner::plan_packets_with_selection_and_progress(
+                &config,
+                path,
+                &options,
+                &selection,
+                catalog.as_ref(),
+            )?;
             if let Some(output) = output {
+                if output.exists()
+                    && options.progress_file.is_some()
+                    && crate::progress::ProgressReporter::open(
+                        options.progress_file.as_deref().unwrap(),
+                        "packet-plan",
+                    )?
+                    .snapshot()?
+                    .state
+                        == crate::progress::ProgressState::Completed
+                {
+                    let existing: crate::planner::PacketPlanReport =
+                        serde_json::from_slice(&std::fs::read(output)?)?;
+                    emit(cli.json, &existing)?;
+                    return Ok(());
+                }
                 keys::write_private_new(output, &serde_json::to_vec_pretty(&report)?)?;
             }
             emit(cli.json, &report)?;
@@ -518,16 +542,31 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
             let selection = load_selection_args(selection)?;
             let mut config = context.config.clone();
             config.packing.dictionary_enabled |= *dictionary;
-            let report = backup::backup_path_with_selection(
-                &context.catalog,
-                &context.keys,
-                context.storage.as_ref(),
-                &config,
-                dataset_id,
-                path,
-                &selection,
-            )
-            .await?;
+            let report = if let Some(progress_path) = &cli.progress_file {
+                let progress = crate::progress::ProgressReporter::open(progress_path, "backup")?;
+                backup::backup_path_with_selection_and_progress(
+                    &context.catalog,
+                    &context.keys,
+                    context.storage.as_ref(),
+                    &config,
+                    dataset_id,
+                    path,
+                    &selection,
+                    &progress,
+                )
+                .await?
+            } else {
+                backup::backup_path_with_selection(
+                    &context.catalog,
+                    &context.keys,
+                    context.storage.as_ref(),
+                    &config,
+                    dataset_id,
+                    path,
+                    &selection,
+                )
+                .await?
+            };
             emit(cli.json, &BackendReport::new(context.backend, report))?;
         }
         Command::Snapshots { dataset } => {
@@ -739,15 +778,29 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                 &restore_config,
                 dataset_config.encryption.scratch_directory.clone(),
             )?;
-            let report = restore::execute_restore(
-                &context.catalog,
-                context.storage.as_ref(),
-                &context.keys,
-                &plan,
-                destination,
-                &options,
-            )
-            .await?;
+            let report = if let Some(progress_path) = &cli.progress_file {
+                let progress = crate::progress::ProgressReporter::open(progress_path, "restore")?;
+                restore::execute_restore_with_progress(
+                    &context.catalog,
+                    context.storage.as_ref(),
+                    &context.keys,
+                    &plan,
+                    destination,
+                    &options,
+                    Some(&progress),
+                )
+                .await?
+            } else {
+                restore::execute_restore(
+                    &context.catalog,
+                    context.storage.as_ref(),
+                    &context.keys,
+                    &plan,
+                    destination,
+                    &options,
+                )
+                .await?
+            };
             emit(cli.json, &report)?;
         }
         Command::Verify => {
@@ -1305,6 +1358,31 @@ fn initialize(cli: &Cli, args: &InitArgs) -> Result<serde_json::Value> {
         "local_catalog": catalog_path,
         "status": "initialized; keep the offline recovery bundle and passphrase separately"
     }))
+}
+
+fn optional_plan_catalog(cli: &Cli, config: &config::Config) -> Result<Option<catalog::Catalog>> {
+    if !config.performance.scan_reuse_enabled {
+        return Ok(None);
+    }
+    let bundle = cli
+        .recovery_bundle
+        .clone()
+        .unwrap_or_else(|| config.encryption.recovery_bundle.clone());
+    let passphrase = recovery_passphrase(cli)?;
+    let keys = keys::Keyring::load_bundle(&bundle, &passphrase)?;
+    if keys.vault_id() != config.vault.id {
+        return Err(Error::Configuration(
+            "recovery bundle and configuration belong to different vaults".into(),
+        ));
+    }
+    if let Some(parent) = config.encryption.local_catalog.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    Ok(Some(catalog::Catalog::open(
+        &config.encryption.local_catalog,
+        config.vault.id,
+        &local_catalog_key(&keys),
+    )?))
 }
 
 async fn open_context(cli: &Cli) -> Result<Context> {

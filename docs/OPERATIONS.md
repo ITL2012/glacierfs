@@ -39,6 +39,14 @@ The journal is create-new JSONL with mode `0600` on Unix and flushes every event
 
 Simulation objects and their catalog are not production backups. A later AWS cutover must initialize a fresh production vault and prove current source content again; archived flags in a simulation catalog must never suppress real uploads. The current dry-run stack is a resumable one-shot workflow, not the complete month-long scheduler.
 
+## Progress and interruption resume
+
+`--progress-file PATH` enables a mode-`0600` progress snapshot for packet planning, backup, and restore. The JSON snapshot contains operation/stage, running/completed/failed state, run UUID, timestamps, processed items/bytes, totals when known, and a stage percentage. Absolute source paths and secrets are not included.
+
+Packet planning also writes `<progress-file>.packs.jsonl`, an append-only journal of completed pack reports. On resume, GlacierFS scans and revalidates the current source and resolved policy, then skips only completed packs with the same fingerprint. Changed source or policy is rejected rather than replayed. Completed runs are idempotent, and an interrupted final output can be reconstructed from the completed-pack journal. Reuse the same progress file only for the same source and policy; use a new file for a different job.
+
+The snapshot updates at stage transitions and at most every five seconds during active work. Progress is per stage rather than a misleading whole-job percentage: initial traversal has no known total, while hashing and planning receive totals after the scan. Existing backup and restore checkpoints remain the durability authority; progress files are observation aids, not recovery metadata.
+
 ## XL multi-pack files
 
 The default target is 20 GiB per pack; `packing.target_pack_size` changes it. Files larger than the target are split into independently encrypted/compressed parts, while ordinary files remain file-atomic. Every part pack contains a manifest in both the encrypted binary index and SQLCipher inventory with the whole-file identity, ordered part offsets, forward/back references, and every required pack UUID. Whole-file SHA-256 and per-part hashes are verified independently.

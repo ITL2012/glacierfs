@@ -74,7 +74,52 @@ pub fn scan_source_with_performance_and_evidence(
     performance: &crate::config::PerformanceConfig,
     evidence_catalog: Option<&Catalog>,
 ) -> Result<ScannedSource> {
+    scan_source_with_performance_and_evidence_and_progress(
+        vault_id,
+        source,
+        selection,
+        performance,
+        evidence_catalog,
+        None,
+    )
+}
+
+pub fn scan_source_with_performance_and_evidence_and_progress(
+    vault_id: Uuid,
+    source: &Path,
+    selection: Option<&crate::selection::Selection>,
+    performance: &crate::config::PerformanceConfig,
+    evidence_catalog: Option<&Catalog>,
+    progress: Option<&crate::progress::ProgressReporter>,
+) -> Result<ScannedSource> {
+    let result = scan_source_with_progress_impl(
+        vault_id,
+        source,
+        selection,
+        performance,
+        evidence_catalog,
+        progress,
+    );
+    if let Some(progress) = progress
+        && let Err(error) = &result
+    {
+        progress.fail(error.code())?;
+    }
+    result
+}
+
+fn scan_source_with_progress_impl(
+    vault_id: Uuid,
+    source: &Path,
+    selection: Option<&crate::selection::Selection>,
+    performance: &crate::config::PerformanceConfig,
+    evidence_catalog: Option<&Catalog>,
+    progress: Option<&crate::progress::ProgressReporter>,
+) -> Result<ScannedSource> {
     use rayon::prelude::*;
+    if let Some(progress) = progress {
+        progress.start_stage("scan")?;
+    }
     if let Some(selection) = selection {
         selection.validate_root(source)?;
     }
@@ -106,6 +151,9 @@ pub fn scan_source_with_performance_and_evidence(
             .map_err(|_| Error::InvalidPath(item.path().to_path_buf()))?;
         let logical_path = crate::path_encoding::encode_logical_path(relative)?;
         let metadata = metadata_for(&item)?;
+        if let Some(progress) = progress {
+            progress.advance(1, item.metadata().map_or(0, |metadata| metadata.len()))?;
+        }
         if item.file_type().is_dir() {
             entries.push(LogicalEntry::directory(logical_path, metadata));
         } else if item.file_type().is_symlink() {
@@ -181,6 +229,12 @@ pub fn scan_source_with_performance_and_evidence(
     }
     let reused_count = reused.len() as u64;
     let fresh_work_count = file_work.len() as u64;
+    if let Some(progress) = progress {
+        progress.start_stage("hash")?;
+        for file in &reused {
+            progress.advance(1, file.file.original_size)?;
+        }
+    }
     let io_controller = crate::io_control::IoController::from_performance(performance, None)?;
     let configured_workers = if performance.hash_workers == 0 {
         std::thread::available_parallelism().map_or(1, usize::from)
@@ -190,10 +244,16 @@ pub fn scan_source_with_performance_and_evidence(
     let hash_batch = |batch: Vec<FileWork>, workers: usize| {
         let controller = io_controller.clone();
         let hash = || {
-            batch
+            let results = batch
                 .into_par_iter()
                 .map(|work| hash_file(vault_id, work, controller.clone(), workers))
-                .collect::<Result<Vec<_>>>()
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(progress) = progress {
+                for result in &results {
+                    progress.advance(1, result.file.original_size)?;
+                }
+            }
+            Ok::<Vec<HashedFile>, Error>(results)
         };
         if performance.hash_workers == 0 && !performance.adaptive_io {
             hash()
@@ -393,7 +453,10 @@ pub async fn backup_path(
     dataset_id: Uuid,
     source: &Path,
 ) -> Result<BackupReport> {
-    backup_path_inner(catalog, keys, storage, config, dataset_id, source, None).await
+    backup_path_inner(
+        catalog, keys, storage, config, dataset_id, source, None, None,
+    )
+    .await
 }
 
 pub async fn backup_path_with_decider(
@@ -430,10 +493,40 @@ pub async fn backup_path_with_selection(
         dataset_id,
         source,
         Some(selection),
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn backup_path_with_selection_and_progress(
+    catalog: &Catalog,
+    keys: &Keyring,
+    storage: &dyn ObjectStorage,
+    config: &Config,
+    dataset_id: Uuid,
+    source: &Path,
+    selection: &crate::selection::Selection,
+    progress: &crate::progress::ProgressReporter,
+) -> Result<BackupReport> {
+    let result = backup_path_inner(
+        catalog,
+        keys,
+        storage,
+        config,
+        dataset_id,
+        source,
+        Some(selection),
+        Some(progress),
+    )
+    .await;
+    if let Err(error) = &result {
+        progress.fail(error.code())?;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn backup_path_inner(
     catalog: &Catalog,
     keys: &Keyring,
@@ -442,6 +535,7 @@ async fn backup_path_inner(
     dataset_id: Uuid,
     source: &Path,
     selection: Option<&crate::selection::Selection>,
+    progress: Option<&crate::progress::ProgressReporter>,
 ) -> Result<BackupReport> {
     let resolved_config = config.for_dataset(catalog, dataset_id)?;
     let config = &resolved_config;
@@ -463,13 +557,14 @@ async fn backup_path_inner(
         &config.buckets.catalog_prefix,
     )
     .await?;
-    let checkpoint = crate::checkpoint::create_or_resume_scan(
+    let checkpoint = crate::checkpoint::create_or_resume_scan_with_progress(
         catalog,
         config,
         dataset_id,
         source,
         selection,
         expected_root_etag.clone(),
+        progress,
     )
     .await?;
     let job = checkpoint.job;
@@ -479,6 +574,14 @@ async fn backup_path_inner(
         ));
     }
     let scanned = checkpoint.scanned;
+    if let Some(progress) = progress {
+        progress.scan_completed(
+            job.fingerprint.clone(),
+            scanned.logical_files,
+            scanned.total_bytes,
+        )?;
+        progress.start_stage("pack")?;
+    }
     let prepared = crate::checkpoint::prepare_snapshot_for_job(catalog, &job)?;
     let scan_completed_unix = crate::storage::now_unix();
     crate::cli::status_event("scan-complete", crate::model::Durability::BackupPending);
@@ -508,6 +611,13 @@ async fn backup_path_inner(
         crate::spool::build_shared_spools(&required_files, config, pack_io_controller.clone())?;
     let mut cache_upload_volume = 0_u64;
     if config.cache.hot_cache_enabled {
+        if let Some(progress) = progress {
+            progress.start_stage("hot-cache")?;
+            progress.set_totals(
+                Some(prepared.required_contents.len() as u64),
+                Some(required_files.iter().map(|file| file.original_size).sum()),
+            )?;
+        }
         use futures::{StreamExt, TryStreamExt};
         let uploads =
             futures::stream::iter(prepared.required_contents.iter().map(|content| async {
@@ -535,6 +645,9 @@ async fn backup_path_inner(
             .await?;
         for size in uploads.into_iter().flatten() {
             cache_upload_volume = cache_upload_volume.saturating_add(size);
+            if let Some(progress) = progress {
+                progress.advance(1, size)?;
+            }
         }
     }
 
@@ -545,6 +658,18 @@ async fn backup_path_inner(
     let mut plaintext_new_bytes = 0_u64;
     let mut new_packs = 0_u64;
     let mut dictionary_compressed_files = 0_u64;
+    if let Some(progress) = progress {
+        progress.start_stage("archive-upload")?;
+        progress.set_totals(
+            Some(groups.len() as u64),
+            Some(
+                groups
+                    .iter()
+                    .flat_map(|group| group.iter().map(|file| file.original_size))
+                    .sum(),
+            ),
+        )?;
+    }
     let pending_packs = upload_packs_concurrently(
         catalog,
         dataset_id,
@@ -558,6 +683,7 @@ async fn backup_path_inner(
         &xl_manifests,
         &namespace,
         Some(&job),
+        progress,
     )
     .await?;
     for pending in pending_packs {
@@ -616,6 +742,9 @@ async fn backup_path_inner(
     let unique_contents = catalog
         .snapshot_content_ids(prepared.root_directory_id)?
         .len() as u64;
+    if let Some(progress) = progress {
+        progress.complete()?;
+    }
     Ok(BackupReport {
         snapshot_id: snapshot.snapshot_id,
         durability: crate::model::Durability::ArchivedAndVerified,
@@ -672,6 +801,7 @@ async fn upload_packs_concurrently(
     xl_manifests: &BTreeMap<Uuid, crate::pack::XlPackManifest>,
     namespace: &[NamespaceEntry],
     job: Option<&crate::checkpoint::BackupJob>,
+    progress: Option<&crate::progress::ProgressReporter>,
 ) -> Result<Vec<PendingArchivePack>> {
     use futures::{StreamExt, TryStreamExt};
     let checkpoints = match job {
@@ -682,12 +812,27 @@ async fn upload_packs_concurrently(
     let mut to_build = Vec::new();
     for (sequence, group) in groups.into_iter().enumerate() {
         match checkpoints.get(&sequence) {
-            Some(checkpoint) if checkpoint.state == "committed" => continue,
+            Some(checkpoint) if checkpoint.state == "committed" => {
+                if let Some(progress) = progress {
+                    let built: crate::pack::BuiltPack = serde_json::from_str(
+                        checkpoint.built_json.as_deref().ok_or_else(|| {
+                            Error::Integrity(
+                                "committed pack checkpoint is missing its build".into(),
+                            )
+                        })?,
+                    )?;
+                    progress.advance(1, built.file_size)?;
+                }
+                continue;
+            }
             Some(checkpoint) if checkpoint.state == "uploaded" => {
                 let json = checkpoint.pending_json.as_ref().ok_or_else(|| {
                     Error::Integrity("uploaded pack checkpoint is missing metadata".into())
                 })?;
                 let uploaded: PendingArchivePack = serde_json::from_str(json)?;
+                if let Some(progress) = progress {
+                    progress.advance(1, uploaded.built.file_size)?;
+                }
                 commit_pending_pack(catalog, uploaded, dataset_id, config, job)?;
             }
             Some(checkpoint) if checkpoint.state == "planned" => {
@@ -715,6 +860,9 @@ async fn upload_packs_concurrently(
                             uploaded.built.index.pack_id,
                             &serde_json::to_string(&uploaded)?,
                         )?;
+                    }
+                    if let Some(progress) = progress {
+                        progress.advance(1, uploaded.built.file_size)?;
                     }
                     pending.push(uploaded);
                 } else {
@@ -758,6 +906,9 @@ async fn upload_packs_concurrently(
                 uploaded.built.index.pack_id,
                 &serde_json::to_string(&uploaded)?,
             )?;
+        }
+        if let Some(progress) = progress {
+            progress.advance(1, uploaded.built.file_size)?;
         }
         Ok::<PendingArchivePack, Error>(uploaded)
     };

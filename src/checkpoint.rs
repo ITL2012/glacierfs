@@ -48,6 +48,27 @@ pub async fn create_or_resume_scan(
     selection: Option<&Selection>,
     expected_root_etag: Option<String>,
 ) -> Result<ScanCheckpoint> {
+    create_or_resume_scan_with_progress(
+        catalog,
+        config,
+        dataset_id,
+        source,
+        selection,
+        expected_root_etag,
+        None,
+    )
+    .await
+}
+
+pub async fn create_or_resume_scan_with_progress(
+    catalog: &Catalog,
+    config: &Config,
+    dataset_id: Uuid,
+    source: &Path,
+    selection: Option<&Selection>,
+    expected_root_etag: Option<String>,
+    progress: Option<&crate::progress::ProgressReporter>,
+) -> Result<ScanCheckpoint> {
     let source_root = source.canonicalize().map_err(|e| Error::io(source, e))?;
     let fingerprint = fingerprint(
         &source_root,
@@ -68,7 +89,14 @@ pub async fn create_or_resume_scan(
     }
     let scanned = match fresh {
         Some(scanned) => scanned,
-        None => scan_source(catalog, config, &source_root, selection)?,
+        None => crate::backup::scan_source_with_performance_and_evidence_and_progress(
+            config.vault.id,
+            &source_root,
+            selection,
+            &config.performance,
+            config.performance.scan_reuse_enabled.then_some(catalog),
+            progress,
+        )?,
     };
     let snapshot_id = Uuid::new_v4();
     catalog.prepare_snapshot_with_id(

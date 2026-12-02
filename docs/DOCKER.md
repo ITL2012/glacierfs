@@ -90,6 +90,8 @@ Set these Portainer environment values locally; do not commit their actual paths
 - `GLACIERFS_OBSERVE_HOME`: the separate observation configuration directory, mounted read-write.
 - `GLACIERFS_REPORTS` and `GLACIERFS_SCRATCH`: agent-owned writable directories for reports and temporary measurements. No pack simulation directory is mounted.
 - `GLACIERFS_PASSPHRASE_FILE`: a mode-`0600` observation-only passphrase file, mounted read-only. Use a unique secret for this vault, not a production passphrase.
-- Optional `GLACIERFS_RUN_ID`: a new identifier for each attempt. If omitted, the container generates a UTC timestamp.
+- Optional `GLACIERFS_RUN_ID`: a stable identifier for a resumable job. If omitted, the container generates a UTC timestamp and starts a new job. Use the same ID to resume and a different ID for a different source or policy.
+
+Each run also writes `progress.json` and `progress.packs.jsonl` in its report directory. These provide stage counts/percentages and completed-pack replay without exposing absolute source paths. Reusing a completed run verifies the source again instead of blindly replaying old requests.
 
 Deploy `docker-compose.dryrun.yml` only after selection counts and free capacity have been checked. The `init` service is idempotent and the `dryrun` service runs once. Rerunning with a new run ID resumes the observation vault without overwriting an earlier journal. A dedicated `.glacierfs-observe` agent directory may be used for permanent state; that name is always excluded from backup selection. This stack does not yet provide the full off-peak scheduler or production promotion workflow.

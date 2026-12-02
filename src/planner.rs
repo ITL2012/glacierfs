@@ -7,6 +7,7 @@ use crate::pack::{GPK_FOOTER_LEN, GPK_HEADER_LEN, GPK_RECORD_HEADER_LEN, PackBui
 use crate::packing::ScannedFile;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,8 @@ pub struct PacketPlanOptions {
     pub dictionary_enabled: bool,
     pub accuracy: PlanAccuracy,
     pub metadata: crate::pack::PackMetadataOptions,
+    pub progress_file: Option<PathBuf>,
+    pub stop_after_packs: Option<u64>,
 }
 
 impl PacketPlanOptions {
@@ -43,6 +46,8 @@ impl PacketPlanOptions {
             dictionary_enabled: config.packing.dictionary_enabled,
             accuracy: PlanAccuracy::Estimated,
             metadata: crate::pack::PackMetadataOptions::from_config(config),
+            progress_file: None,
+            stop_after_packs: None,
         }
     }
 }
@@ -123,7 +128,7 @@ pub fn plan_packets(
     source: &Path,
     options: &PacketPlanOptions,
 ) -> Result<PacketPlanReport> {
-    plan_packets_inner(config, source, options, None)
+    plan_packets_inner(config, source, options, None, None)
 }
 
 pub fn plan_packets_with_decider(
@@ -134,7 +139,7 @@ pub fn plan_packets_with_decider(
 ) -> Result<PacketPlanReport> {
     let decider = crate::decider::load_selection(manifest_path, None)?;
     let selection = crate::selection::Selection::from_decider(&decider);
-    plan_packets_inner(config, source, options, Some(&selection))
+    plan_packets_inner(config, source, options, Some(&selection), None)
 }
 
 pub fn plan_packets_with_selection(
@@ -143,7 +148,17 @@ pub fn plan_packets_with_selection(
     options: &PacketPlanOptions,
     selection: &crate::selection::Selection,
 ) -> Result<PacketPlanReport> {
-    plan_packets_inner(config, source, options, Some(selection))
+    plan_packets_inner(config, source, options, Some(selection), None)
+}
+
+pub fn plan_packets_with_selection_and_progress(
+    config: &Config,
+    source: &Path,
+    options: &PacketPlanOptions,
+    selection: &crate::selection::Selection,
+    catalog: Option<&crate::catalog::Catalog>,
+) -> Result<PacketPlanReport> {
+    plan_packets_inner(config, source, options, Some(selection), catalog)
 }
 
 fn plan_packets_inner(
@@ -151,6 +166,36 @@ fn plan_packets_inner(
     source: &Path,
     options: &PacketPlanOptions,
     selection: Option<&crate::selection::Selection>,
+    catalog: Option<&crate::catalog::Catalog>,
+) -> Result<PacketPlanReport> {
+    let progress = options
+        .progress_file
+        .as_deref()
+        .map(|path| crate::progress::ProgressReporter::open(path, "packet-plan"))
+        .transpose()?;
+    let result = plan_packets_with_progress(
+        config,
+        source,
+        options,
+        selection,
+        catalog,
+        progress.as_ref(),
+    );
+    if let Some(progress) = progress
+        && let Err(error) = &result
+    {
+        progress.fail(error.code())?;
+    }
+    result
+}
+
+fn plan_packets_with_progress(
+    config: &Config,
+    source: &Path,
+    options: &PacketPlanOptions,
+    selection: Option<&crate::selection::Selection>,
+    catalog: Option<&crate::catalog::Catalog>,
+    progress: Option<&crate::progress::ProgressReporter>,
 ) -> Result<PacketPlanReport> {
     config.validate()?;
     if options.target_pack_size == 0 || options.target_pack_size > options.max_pack_size {
@@ -158,11 +203,13 @@ fn plan_packets_inner(
             "invalid packet-plan target/max size".into(),
         ));
     }
-    let scanned = crate::backup::scan_source_with_performance(
+    let scanned = crate::backup::scan_source_with_performance_and_evidence_and_progress(
         config.vault.id,
         source,
         selection,
         &config.performance,
+        catalog,
+        progress,
     )?;
     let mut unique: BTreeMap<Uuid, PlannedFileBuilder> = BTreeMap::new();
     for entry in &scanned.entries {
@@ -191,10 +238,48 @@ fn plan_packets_inner(
             .push(PathBuf::from(&entry.path));
     }
     let files: Vec<ScannedFile> = unique.values().map(|entry| entry.file.clone()).collect();
+    let fingerprint = packet_fingerprint(config, options, &scanned)?;
     let xl_plan = crate::xl::plan_groups(&files, config)?;
     let groups = xl_plan.groups;
     let xl_manifests = xl_plan.manifests;
     let xl_part_files = xl_plan.part_files;
+    let mut packs = if let Some(progress) = progress {
+        let resume = progress.resume()?;
+        if resume
+            .snapshot
+            .scan_fingerprint
+            .as_deref()
+            .is_some_and(|stored| stored != fingerprint)
+        {
+            return Err(Error::UnsafeOperation(
+                "source or policy changed; use a new progress file".into(),
+            ));
+        }
+        resume.completed_packs
+    } else {
+        Vec::new()
+    };
+    if packs.len() > groups.len()
+        || packs
+            .iter()
+            .enumerate()
+            .any(|(index, pack)| pack.plan_index != index as u64)
+    {
+        return Err(Error::Integrity(
+            "completed-pack checkpoint does not match the planned sequence".into(),
+        ));
+    }
+    let unique_bytes = unique
+        .values()
+        .map(|entry| entry.file.original_size)
+        .sum::<u64>();
+    if let Some(progress) = progress {
+        progress.scan_completed(fingerprint, unique.len() as u64, unique_bytes)?;
+        progress.start_stage("plan")?;
+        progress.set_totals(Some(groups.len() as u64), Some(unique_bytes))?;
+        let resumed_bytes = packs.iter().map(|pack| pack.original_bytes).sum();
+        progress.advance(packs.len() as u64, resumed_bytes)?;
+    }
     let exact_scratch = if options.accuracy == PlanAccuracy::ExactTemporaryBuild {
         std::fs::create_dir_all(&config.encryption.scratch_directory)
             .map_err(|e| Error::io(&config.encryption.scratch_directory, e))?;
@@ -208,9 +293,18 @@ fn plan_packets_inner(
         None
     };
     let keys = crate::keys::Keyring::from_master(Uuid::new_v4(), [0; 32]);
-    let mut packs = Vec::new();
     for (index, group) in groups.into_iter().enumerate() {
-        packs.push(plan_pack(
+        if index < packs.len() {
+            continue;
+        }
+        if let Some(limit) = options.stop_after_packs
+            && packs.len() >= limit as usize
+        {
+            return Err(Error::Other(anyhow::anyhow!(
+                "planned interruption after {limit} packs"
+            )));
+        }
+        let pack = plan_pack(
             &unique,
             group,
             index as u64,
@@ -218,17 +312,17 @@ fn plan_packets_inner(
             exact_scratch.as_ref().map(|directory| directory.path()),
             &keys,
             &xl_manifests,
-        )?);
+        )?;
+        if let Some(progress) = progress {
+            progress.pack_completed(&pack)?;
+        }
+        packs.push(pack);
     }
     for path in xl_part_files {
         let _ = std::fs::remove_file(path);
     }
     let compressed_bytes = packs.iter().map(|pack| pack.compressed_bytes).sum::<u64>();
     let physical_pack_bytes = packs.iter().map(|pack| pack.total_pack_bytes).sum::<u64>();
-    let unique_bytes = unique
-        .values()
-        .map(|entry| entry.file.original_size)
-        .sum::<u64>();
     let glacier_metadata_bytes = if matches!(
         config.vault.storage_class,
         StorageClass::GlacierDeepArchive | StorageClass::GlacierFlexibleRetrieval
@@ -254,6 +348,9 @@ fn plan_packets_inner(
         if options.dictionary_enabled {
             notes.push("Dictionary savings are evaluated only by exact temporary pack construction, not by estimated mode.".into());
         }
+    }
+    if let Some(progress) = progress {
+        progress.complete()?;
     }
     Ok(PacketPlanReport {
         generated_at_unix: crate::storage::now_unix(),
@@ -307,6 +404,31 @@ fn plan_packets_inner(
         packs,
         notes,
     })
+}
+
+fn hash_field(hasher: &mut Sha256, value: &[u8]) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value);
+}
+
+fn packet_fingerprint(
+    config: &Config,
+    options: &PacketPlanOptions,
+    scanned: &crate::backup::ScannedSource,
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hash_field(&mut hasher, b"glacierfs/v1/packet-plan");
+    hash_field(&mut hasher, &serde_json::to_vec(config)?);
+    hash_field(&mut hasher, format!("{:?}", options.accuracy).as_bytes());
+    hash_field(&mut hasher, options.similarity_policy.name().as_bytes());
+    hash_field(&mut hasher, &options.target_pack_size.to_le_bytes());
+    hash_field(&mut hasher, &options.max_pack_size.to_le_bytes());
+    hash_field(&mut hasher, &options.compression_level.to_le_bytes());
+    hash_field(&mut hasher, &options.frame_size.to_le_bytes());
+    hash_field(&mut hasher, &[u8::from(options.dictionary_enabled)]);
+    hash_field(&mut hasher, &serde_json::to_vec(&scanned.entries)?);
+    hash_field(&mut hasher, &serde_json::to_vec(&scanned.files)?);
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn plan_pack(

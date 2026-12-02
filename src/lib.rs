@@ -25,6 +25,7 @@ pub mod packing;
 pub mod path_encoding;
 pub mod planner;
 pub mod profile;
+pub mod progress;
 pub mod recovery;
 pub mod repair;
 pub mod restore;

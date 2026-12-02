@@ -405,6 +405,37 @@ pub async fn execute_restore(
     destination: &Path,
     options: &RestoreOptions,
 ) -> Result<RestoreReport> {
+    execute_restore_with_progress(catalog, storage, keys, plan, destination, options, None).await
+}
+
+pub async fn execute_restore_with_progress(
+    catalog: &Catalog,
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    plan: &RestorePlan,
+    destination: &Path,
+    options: &RestoreOptions,
+    progress: Option<&crate::progress::ProgressReporter>,
+) -> Result<RestoreReport> {
+    let result =
+        execute_restore_impl(catalog, storage, keys, plan, destination, options, progress).await;
+    if let Some(progress) = progress
+        && let Err(error) = &result
+    {
+        progress.fail(error.code())?;
+    }
+    result
+}
+
+async fn execute_restore_impl(
+    catalog: &Catalog,
+    storage: &dyn ObjectStorage,
+    keys: &Keyring,
+    plan: &RestorePlan,
+    destination: &Path,
+    options: &RestoreOptions,
+    progress: Option<&crate::progress::ProgressReporter>,
+) -> Result<RestoreReport> {
     if options.restored_copy_days == 0 {
         return Err(Error::Configuration(
             "restored-copy duration must be at least one day".into(),
@@ -413,6 +444,18 @@ pub async fn execute_restore(
     fs::create_dir_all(&options.scratch_directory)
         .map_err(|e| Error::io(&options.scratch_directory, e))?;
     let destination_root = prepare_destination_root(destination)?;
+    if let Some(progress) = progress {
+        progress.start_stage("restore")?;
+        progress.set_totals(
+            Some(plan.logical_files),
+            Some(
+                plan.files
+                    .iter()
+                    .map(|file| file.entry.original_size.unwrap_or(0))
+                    .sum(),
+            ),
+        )?;
+    }
     let mut report = RestoreReport {
         snapshot_id: plan.snapshot_id,
         files_restored: 0,
@@ -568,6 +611,9 @@ pub async fn execute_restore(
             let destination = destination_path(&destination_root, &file.entry.path)?;
             copy_verified(plaintext, &destination, record)?;
             apply_metadata(&destination, &file.entry.metadata)?;
+            if let Some(progress) = progress {
+                progress.advance(1, record.original_size)?;
+            }
             report.files_restored += 1;
             report.destinations.push(destination);
         }
@@ -594,6 +640,9 @@ pub async fn execute_restore(
         let destination = destination_path(&destination_root, &file.entry.path)?;
         copy_verified(&assembly.path, &destination, &record)?;
         apply_metadata(&destination, &file.entry.metadata)?;
+        if let Some(progress) = progress {
+            progress.advance(1, record.original_size)?;
+        }
         report.files_restored += 1;
         report.destinations.push(destination);
     }
@@ -619,6 +668,9 @@ pub async fn execute_restore(
     }
     for (path, entry) in restored_directories.into_iter().rev() {
         apply_metadata(&path, &entry.metadata)?;
+    }
+    if let Some(progress) = progress {
+        progress.complete()?;
     }
     Ok(report)
 }
