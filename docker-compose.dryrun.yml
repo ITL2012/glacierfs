@@ -47,6 +47,8 @@ services:
           -e 's/^hash_workers = 0$/hash_workers = 1/' \
           -e 's/^hot_upload_concurrency = 4$/hot_upload_concurrency = 1/' \
           -e 's/^adaptive_io = false$/adaptive_io = true/' \
+          -e 's/^scan_reuse_enabled = false$/scan_reuse_enabled = true/' \
+          -e 's/^scan_reuse_full_hash_seconds = 86400$/scan_reuse_full_hash_seconds = 604800/' \
           /var/lib/glacierfs/config.toml
         if ! grep -q '^source_read_limit_bytes_per_second' /var/lib/glacierfs/config.toml; then
           sed -i '/^\[performance\]/a source_read_limit_bytes_per_second = 33554432\nscratch_write_limit_bytes_per_second = 67108864' /var/lib/glacierfs/config.toml
