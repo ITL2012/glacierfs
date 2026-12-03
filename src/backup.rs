@@ -279,22 +279,30 @@ fn scan_source_with_progress_impl(
                     controller
                         .recommended_workers(crate::io_control::IoKind::Source, configured_workers)
                 });
-            hashed.extend(hash_batch(batch, workers)?);
+            let results = hash_batch(batch, workers)?;
+            persist_fresh_evidence(evidence_catalog, evidence_root.as_deref(), &results)?;
+            hashed.extend(results);
+            #[cfg(test)]
+            if TEST_STOP_AFTER_HASH_BATCHES.with(|remaining| match remaining.get() {
+                Some(1) => {
+                    remaining.set(Some(0));
+                    true
+                }
+                Some(count) => {
+                    remaining.set(Some(count - 1));
+                    false
+                }
+                None => false,
+            }) {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "test stop after committed hash batch"
+                )));
+            }
         }
     } else {
-        hashed = hash_batch(file_work, configured_workers)?;
-    }
-    if let Some(root) = evidence_root {
-        for result in hashed.iter().filter(|result| result.fresh) {
-            crate::scan_evidence::store_evidence(
-                evidence_catalog.expect("evidence catalog exists"),
-                &root,
-                &result.file.source_path,
-                result.signature.as_ref().expect("fresh evidence signature"),
-                &result.file,
-                crate::storage::now_unix(),
-            )?;
-        }
+        let results = hash_batch(file_work, configured_workers)?;
+        persist_fresh_evidence(evidence_catalog, evidence_root.as_deref(), &results)?;
+        hashed = results;
     }
     hashed.sort_by(|left, right| left.entry.path.cmp(&right.entry.path));
     let mut files = BTreeMap::new();
@@ -336,6 +344,39 @@ struct HashedFile {
     file: ScannedFile,
     signature: Option<crate::scan_evidence::SourceSignature>,
     fresh: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_STOP_AFTER_HASH_BATCHES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn persist_fresh_evidence(
+    catalog: Option<&Catalog>,
+    source_root: Option<&Path>,
+    results: &[HashedFile],
+) -> Result<()> {
+    let (Some(catalog), Some(source_root)) = (catalog, source_root) else {
+        return Ok(());
+    };
+    if results.is_empty() {
+        return Ok(());
+    }
+    let now = crate::storage::now_unix();
+    catalog.in_transaction(|| {
+        for result in results.iter().filter(|result| result.fresh) {
+            crate::scan_evidence::store_evidence(
+                catalog,
+                source_root,
+                &result.file.source_path,
+                result.signature.as_ref().expect("fresh evidence signature"),
+                &result.file,
+                now,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 fn hash_file(
@@ -1230,4 +1271,75 @@ fn file_checksum_b64(path: &Path) -> Result<String> {
 fn checksum_b64(digest: &[u8; 32]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_hash_batch_resumes_from_saved_evidence() {
+        let root = tempfile::TempDir::new().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        for index in 0..70 {
+            fs::write(
+                source.join(format!("file-{index:02}")),
+                format!("content-{index}"),
+            )
+            .unwrap();
+        }
+        let home = root.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let vault_id = Uuid::new_v4();
+        let catalog = Catalog::open(&home.join("catalog.db"), vault_id, &[91; 32]).unwrap();
+        let performance = crate::config::PerformanceConfig {
+            adaptive_io: true,
+            hash_workers: 2,
+            minimum_io_workers: 2,
+            scan_reuse_enabled: true,
+            scan_reuse_full_hash_seconds: 3600,
+            ..crate::config::PerformanceConfig::default()
+        };
+
+        TEST_STOP_AFTER_HASH_BATCHES.with(|remaining| remaining.set(Some(1)));
+        let interrupted = scan_source_with_performance_and_evidence(
+            vault_id,
+            &source,
+            None,
+            &performance,
+            Some(&catalog),
+        );
+        TEST_STOP_AFTER_HASH_BATCHES.with(|remaining| remaining.set(None));
+        assert!(interrupted.is_err());
+        drop(catalog);
+        let catalog = Catalog::open(&home.join("catalog.db"), vault_id, &[91; 32]).unwrap();
+
+        let canonical_source = source.canonicalize().unwrap();
+        let evidence = crate::scan_evidence::load_evidence(&catalog, &canonical_source).unwrap();
+        assert_eq!(evidence.len(), 32);
+
+        let resumed = scan_source_with_performance_and_evidence(
+            vault_id,
+            &source,
+            None,
+            &performance,
+            Some(&catalog),
+        )
+        .unwrap();
+        assert_eq!(resumed.reused_files, 32);
+        assert_eq!(resumed.hashed_files, 38);
+        assert_eq!(resumed.logical_files, 70);
+
+        let completed = scan_source_with_performance_and_evidence(
+            vault_id,
+            &source,
+            None,
+            &performance,
+            Some(&catalog),
+        )
+        .unwrap();
+        assert_eq!(completed.reused_files, 70);
+        assert_eq!(completed.hashed_files, 0);
+    }
 }

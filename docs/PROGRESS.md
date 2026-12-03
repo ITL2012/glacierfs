@@ -111,11 +111,11 @@ This report tracks verified implementation status. Unchecked items are not claim
 
 ## Stage 8 — Final validation
 
-- [x] Full debug suite passes: 150 tests, 0 failures on 2026-11-29, including the checkpoint and restricted-directory regression tests.
-- [x] Optimized release suite passes: 150 tests, 0 failures on 2026-11-29. The optional `telemetry` feature also compiles.
-- [x] Persistent progress snapshots report scan/hash/plan/backup/restore stages, processed items and bytes, totals, percentages, and completion/failure states. Packet planning has source/policy fingerprints and completed-pack replay with interruption tests.
+- [x] Full debug suite passes: 151 tests, 0 failures on 2026-12-02, including the incremental hash-batch interruption/resume regression.
+- [x] Optimized release suite passes: 151 tests, 0 failures on 2026-12-02. The optional `telemetry` feature also compiles.
+- [x] Persistent progress snapshots report scan/hash/plan/backup/restore stages, processed items and bytes, totals, percentages, and completion/failure states. Packet planning has source/policy fingerprints and completed-pack replay with interruption tests. Fresh scan evidence commits atomically after every 32-file batch so unchanged committed hashes survive interruption.
 - [x] Local dry-run journaling records object operations and intended multipart requests without source paths, suppresses deletes and annotation writes, and refuses non-local backends. Passphrase files enforce restrictive permissions and avoid persistent environment secrets.
-- [x] The documented lint gate `cargo clippy --all-targets -- -D warnings -A clippy::pedantic` and `cargo fmt --check` pass on 2026-11-29. Additionally denying the pedantic group reports style/cast diagnostics and is not claimed clean.
+- [x] The documented lint gate `cargo clippy --all-targets -- -D warnings -A clippy::pedantic` and `cargo fmt --check` pass on 2026-12-02. Additionally denying the pedantic group reports style/cast diagnostics and is not claimed clean.
 - [ ] Large-data, millions-of-files, crash/concurrency, real Linux FUSE, security review, and live AWS cost/disaster-recovery validation completed.
 
 ## Environment limitations

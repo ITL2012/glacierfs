@@ -45,6 +45,8 @@ Simulation objects and their catalog are not production backups. A later AWS cut
 
 Packet planning also writes `<progress-file>.packs.jsonl`, an append-only journal of completed pack reports. On resume, GlacierFS scans and revalidates the current source and resolved policy, then skips only completed packs with the same fingerprint. Changed source or policy is rejected rather than replayed. Completed runs are idempotent, and an interrupted final output can be reconstructed from the completed-pack journal. Reuse the same progress file only for the same source and policy; use a new file for a different job.
 
+With `performance.scan_reuse_enabled`, every completed 32-file hash batch is committed atomically to the local scan-evidence catalog before the next batch begins. After interruption, a full metadata walk still validates current source identities, but unchanged files from committed batches reuse their saved hashes. Only the active uncommitted batch and files with changed or expired evidence need fresh hashing. A file interrupted mid-hash restarts from its beginning; partial-file SHA-256 state is not persisted.
+
 The snapshot updates at stage transitions and at most every five seconds during active work. Progress is per stage rather than a misleading whole-job percentage: initial traversal has no known total, while hashing and planning receive totals after the scan. Existing backup and restore checkpoints remain the durability authority; progress files are observation aids, not recovery metadata.
 
 ## XL multi-pack files

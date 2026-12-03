@@ -1006,7 +1006,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn in_transaction<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn in_transaction<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         match body() {
             Ok(value) => {
