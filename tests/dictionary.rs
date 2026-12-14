@@ -198,4 +198,59 @@ async fn backup_restore_downloads_dictionary_dependencies() {
             *data
         );
     }
+
+    let dependent_file = plan
+        .files
+        .iter()
+        .find(|file| {
+            plan.packs[0]
+                .records
+                .iter()
+                .find(|record| record.record_id == file.location.record_id)
+                .is_some_and(|record| record.dictionary_record_id.is_some())
+        })
+        .unwrap();
+    let dependent_record = plan.packs[0]
+        .records
+        .iter()
+        .find(|record| record.record_id == dependent_file.location.record_id)
+        .unwrap();
+    let dictionary_id = dependent_record.dictionary_record_id.unwrap();
+    let selected_plan = glacierfs::restore::plan_restore(
+        &catalog,
+        &storage,
+        backup.snapshot_id,
+        Some(&dependent_file.entry.path),
+    )
+    .await
+    .unwrap();
+    let selected_pack = &selected_plan.packs[0];
+    assert_eq!(selected_plan.files.len(), 1);
+    assert!(
+        selected_pack
+            .records
+            .iter()
+            .all(|record| record.record_id != dictionary_id)
+    );
+    assert!(
+        selected_pack
+            .dictionary_records
+            .iter()
+            .any(|record| record.record_id == dictionary_id)
+    );
+    let selected_destination = root.path().join("selectively-restored");
+    glacierfs::restore::execute_restore(
+        &catalog,
+        &storage,
+        &keys,
+        &selected_plan,
+        &selected_destination,
+        &options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(selected_destination.join(&dependent_file.entry.path)).unwrap(),
+        fs::read(source.join(&dependent_file.entry.path)).unwrap()
+    );
 }

@@ -113,6 +113,34 @@ fn file_entry(path: &str, spec: &ContentSpec) -> LogicalEntry {
     LogicalEntry::file(path, metadata(), spec.sha, spec.data.len() as u64)
 }
 
+fn namespace_page_fixture(dir: &Path) -> (Catalog, [u8; 32]) {
+    let vault = Uuid::new_v4();
+    let catalog = open_catalog(dir, vault);
+    let dataset = catalog.create_dataset("paged", None, None).unwrap();
+    let payload = content(vault, b"paged namespace payload");
+    let mut alpha_metadata = dir_metadata();
+    alpha_metadata.modified_unix = 1_234;
+    alpha_metadata.extended_attributes = vec![("user.preserved".into(), vec![0, 0xff])];
+    let prepared = catalog
+        .prepare_snapshot(
+            &SnapshotSpec::new(dataset),
+            &[
+                LogicalEntry::directory("alpha", alpha_metadata),
+                file_entry("alpha/a.txt", &payload),
+                LogicalEntry::directory("alpha/nested", dir_metadata()),
+                file_entry("alpha/nested/b.txt", &payload),
+                file_entry("alpha/nested/c.txt", &payload),
+                file_entry("alpha/z-é.txt", &payload),
+                LogicalEntry::directory("beta", dir_metadata()),
+                file_entry("beta/a.txt", &payload),
+                file_entry("middle.txt", &payload),
+                file_entry("zeta.txt", &payload),
+            ],
+        )
+        .unwrap();
+    (catalog, prepared.root_directory_id)
+}
+
 // ---------------------------------------------------------------------------
 // Database open and key handling
 // ---------------------------------------------------------------------------
@@ -1070,4 +1098,149 @@ fn persistent_search_index_matches_namespace_without_directory_traversal() {
         .find_paths_normalized(prepared.root_directory_id, "report.txt")
         .unwrap();
     assert_eq!(normalized.len(), 1);
+}
+
+#[test]
+fn namespace_pages_resume_by_path_without_overlap() {
+    let tmp = TempDir::new().unwrap();
+    let (catalog, root) = namespace_page_fixture(tmp.path());
+    let expected = catalog.list_namespace(root, 256).unwrap();
+
+    // Prove that paging reads the persistent derived index, not directory rows.
+    catalog
+        .connection()
+        .execute("DELETE FROM directory_entries", [])
+        .unwrap();
+    let mut actual = Vec::new();
+    let mut after = None;
+    loop {
+        let page = catalog
+            .list_namespace_page(root, after.as_deref(), None, 3)
+            .unwrap();
+        assert!(page.len() <= 3);
+        if page.is_empty() {
+            break;
+        }
+        after = Some(page.last().unwrap().path.clone());
+        actual.extend(page);
+    }
+    assert_eq!(
+        serde_json::to_value(&actual).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+
+    let error = catalog
+        .list_namespace_page(root, None, None, 0)
+        .unwrap_err();
+    assert!(matches!(error, glacierfs::Error::Configuration(_)));
+}
+
+#[test]
+fn namespace_pages_apply_file_and_directory_selections() {
+    let tmp = TempDir::new().unwrap();
+    let (catalog, root) = namespace_page_fixture(tmp.path());
+    let namespace = catalog.list_namespace(root, 256).unwrap();
+    catalog
+        .connection()
+        .execute("DELETE FROM directory_entries", [])
+        .unwrap();
+
+    let selected_file = catalog
+        .list_namespace_page(root, None, Some("alpha/nested/b.txt"), 128)
+        .unwrap();
+    let expected_file: Vec<_> = namespace
+        .iter()
+        .filter(|entry| entry.path == "alpha/nested/b.txt")
+        .cloned()
+        .collect();
+    assert_eq!(
+        serde_json::to_value(&selected_file).unwrap(),
+        serde_json::to_value(&expected_file).unwrap()
+    );
+    assert!(
+        catalog
+            .list_namespace_page(
+                root,
+                Some("alpha/nested/b.txt"),
+                Some("alpha/nested/b.txt"),
+                1
+            )
+            .unwrap()
+            .is_empty()
+    );
+
+    let expected_directory: Vec<_> = namespace
+        .iter()
+        .filter(|entry| entry.path == "alpha" || entry.path.starts_with("alpha/"))
+        .cloned()
+        .collect();
+    let first = catalog
+        .list_namespace_page(root, None, Some("alpha"), 2)
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].path, "alpha");
+    let second = catalog
+        .list_namespace_page(root, Some(&first[1].path), Some("alpha"), 2)
+        .unwrap();
+    let remainder = catalog
+        .list_namespace_page(root, Some(&second[1].path), Some("alpha"), 128)
+        .unwrap();
+    let actual_directory = [first, second, remainder].concat();
+    assert_eq!(
+        serde_json::to_value(&actual_directory).unwrap(),
+        serde_json::to_value(&expected_directory).unwrap()
+    );
+
+    for path in ["missing", "../outside"] {
+        let error = catalog
+            .list_namespace_page(root, None, Some(path), 128)
+            .unwrap_err();
+        assert!(matches!(error, glacierfs::Error::InvalidPath(_)));
+    }
+}
+
+#[test]
+fn namespace_pages_fall_back_to_bounded_directory_walk() {
+    let tmp = TempDir::new().unwrap();
+    let (catalog, root) = namespace_page_fixture(tmp.path());
+    let expected = catalog.list_namespace(root, 256).unwrap();
+    catalog
+        .connection()
+        .execute("DELETE FROM search_index", [])
+        .unwrap();
+
+    let mut actual = Vec::new();
+    let mut after = None;
+    loop {
+        let page = catalog
+            .list_namespace_page(root, after.as_deref(), None, 2)
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        after = Some(page.last().unwrap().path.clone());
+        actual.extend(page);
+    }
+    assert_eq!(
+        serde_json::to_value(&actual).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+
+    let first = catalog
+        .list_namespace_page(root, None, Some("alpha"), 3)
+        .unwrap();
+    let second = catalog
+        .list_namespace_page(root, Some(&first[2].path), Some("alpha"), 3)
+        .unwrap();
+    let selected: Vec<_> = [first, second]
+        .concat()
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    let expected_selected: Vec<_> = expected
+        .iter()
+        .filter(|entry| entry.path == "alpha" || entry.path.starts_with("alpha/"))
+        .map(|entry| entry.path.clone())
+        .collect();
+    assert_eq!(selected, expected_selected);
 }

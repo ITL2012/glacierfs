@@ -109,6 +109,15 @@ This report tracks verified implementation status. Unchecked items are not claim
 - [x] New archive objects use `.gcp`; existing `.gpk` objects remain readable through cataloged keys.
 - [x] `GLACIERFS_*` environment names are preferred, with legacy variables and `.glacierpack` homes supported as fallbacks. CLI tests cover both naming generations.
 
+## Resumable, cost-guarded bulk recovery
+
+- [x] Persistent paged recovery planning, bounded namespace pagination with authoritative fallback, durable pack/record/content/XL/path state, duplicate-alias handling, and same-pack dictionary dependency selection implemented.
+- [x] Nonblocking bounded cold scheduling, per-object claims with a budgeted pre-submission status recheck, conservative request accounting, fixed physical budgets, plan-specific approval, unknown-cost rejection, and default-deny remote CLI execution implemented. Remote repair/compaction cannot submit unbudgeted cold restores and wait for availability only in local tests.
+- [x] Atomic no-clobber verified publication, per-path resume, durable XL parts/assemblies, symlink/directory reconciliation, final metadata and complete-output validation implemented. Canonical destination aliases share one active job, destination identity is revalidated at execution, and legacy remote restore/prefetch is rejected in favor of the guarded workflow.
+- [x] Seven direct local recovery tests pass: all physical budget boundaries, unknown-cost denial, duplicate cold-request prevention, interrupted range resume, no-overwrite behavior, duplicate/XL aliases, dictionary-only selection, canonical destination aliases/identity checks, Unix symlinks/empty directories/metadata, and Linux-gated non-UTF-8 filesystem coverage. The real CLI cold/resume test and remote-maintenance fail-fast unit test also pass.
+- [x] Full locked default-feature and no-default-feature suites, `cargo fmt --check`, and the documented Clippy gate pass on 2026-12-14.
+- [ ] Live AWS recovery, real AWS charges, million-pack memory benchmarks, and clean-machine AWS disaster recovery remain unverified.
+
 ## Stage 8 — Final validation
 
 - [x] Full debug suite passes: 151 tests, 0 failures on 2026-12-02, including the incremental hash-batch interruption/resume regression.

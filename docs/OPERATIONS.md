@@ -41,7 +41,7 @@ Simulation objects and their catalog are not production backups. A later AWS cut
 
 ## Progress and interruption resume
 
-`--progress-file PATH` enables a mode-`0600` progress snapshot for packet planning, backup, and restore. The JSON snapshot contains operation/stage, running/completed/failed state, run UUID, timestamps, processed items/bytes, totals when known, and a stage percentage. Absolute source paths and secrets are not included.
+`--progress-file PATH` enables a mode-`0600` progress snapshot for packet planning, backup, restore, and bulk recovery. The JSON snapshot contains operation/stage, running/completed/failed state, run UUID, timestamps, processed items/bytes, totals when known, and a stage percentage. Absolute source paths and secrets are not included.
 
 Packet planning also writes `<progress-file>.packs.jsonl`, an append-only journal of completed pack reports. On resume, GlacierFS scans and revalidates the current source and resolved policy, then skips only completed packs with the same fingerprint. Changed source or policy is rejected rather than replayed. Completed runs are idempotent, and an interrupted final output can be reconstructed from the completed-pack journal. Reuse the same progress file only for the same source and policy; use a new file for a different job.
 
@@ -67,14 +67,57 @@ Restore downloads all required parts into a temporary assembly, checks every par
 
 If a primary pack is missing, restore planning can select a verified independent replica. Record authentication and full plaintext verification still run before output. `repair-pack` performs verified immutable replacement when an independent copy is available.
 
-## Restore and prefetch
+## Guarded bulk recovery
 
-- `glacierfs restore-plan SNAPSHOT_UUID [--path PATH]`: consolidates files by pack and reports logical files, unique contents, full-pack restore bytes, record-range download bytes, and current restore state.
-- `glacierfs restore SNAPSHOT_UUID --path PATH --destination DIR --execute`: restores one file or directory tree.
-- `glacierfs restore SNAPSHOT_UUID --all --destination DIR --execute`: restores a complete snapshot.
-- `glacierfs prefetch SNAPSHOT_UUID [--path PATH] [--tier TIER]`: requests the required whole-pack restores without downloading every record.
+Use the persistent bulk workflow for remote recovery, especially directory trees, many packs, duplicate aliases, and XL files:
 
-Supported tiers are Flexible Retrieval Bulk/Standard/Expedited and Deep Archive Bulk/Standard. Instant Retrieval bypasses restore requests. Restored copies expire; temporary-copy storage is chargeable. Restores never overwrite existing files and verify each output hash.
+```sh
+glacierfs bulk-restore-plan SNAPSHOT_UUID \
+  --destination /path/to/new-restore-directory
+# Add --path LOGICAL_PATH to select one file or directory subtree.
+
+glacierfs bulk-restore-status JOB_UUID
+```
+
+Planning and status are local-only. Planning pages through the catalog, writes recovery state to SQLCipher, and makes no object-storage calls. It reports logical files, unique contents/packs, worst-case cold restores and full-pack bytes, dependency- and coalescing-aware range downloads/requests, a metadata/status allowance, tier, restored-copy duration, and a plan fingerprint. Pricing is `UNKNOWN` with provenance `not-supplied`; it is never treated as zero.
+
+After reviewing current AWS pricing and the complete plan, deliberately set this in the vault configuration:
+
+```toml
+[restore]
+allow_recovery_execute = true
+bulk_recovery_concurrency = 2
+```
+
+Then execute with values reviewed from the plan. The following is a template, not safe values to copy blindly:
+
+```sh
+glacierfs bulk-restore JOB_UUID \
+  --execute \
+  --approve-plan PLAN_FINGERPRINT \
+  --allow-unknown-costs \
+  --max-cold-restores REVIEWED_COUNT \
+  --max-full-pack-restore-bytes REVIEWED_BYTES \
+  --max-download-bytes REVIEWED_BYTES \
+  --max-range-requests REVIEWED_COUNT \
+  --max-metadata-requests REVIEWED_COUNT
+```
+
+All five budgets are required, finite, and interpreted as cumulative limits for the job; zero means no spending. They are fixed on the first execution and cannot be changed on resume. Usage is reserved before each request, including failed attempts and a second status check made while holding the object claim before a cold submission. That recheck prevents two jobs from submitting the same archive after both observed a stale `NotRequested` state. There are no hidden billable retries.
+
+The command does not wait inline for every Glacier pack. It submits bounded batches, downloads available packs, checkpoints verified records and output paths, and returns `waiting`, `completed`, or an error. Rerun the identical approved command after an interruption or while waiting. `--progress-file PATH` adds an observational progress snapshot; SQLCipher state remains authoritative. `bulk-restore-status` never refreshes remote state or submits work.
+
+Allow explicit headroom before the first execution if a failed range should be retried: failed requests remain conservatively charged against the fixed budget. An uncertain or failed cold submission additionally requires `--retry-failed-requests` on a deliberate resume. If the fixed budget is insufficient, create and review a new plan rather than treating a budget as adjustable midway through recovery.
+
+Outputs are copied to same-parent temporary files, synced, fully SHA-256 verified, and published without overwriting. A matching already-published file can be adopted after interruption; mismatched or non-regular outputs are hard errors. Duplicate aliases are all restored, but shared content is downloaded once. XL parts and assemblies are checkpointed, and no XL output appears until every part and the whole file verify. Directories, symlinks, and final metadata are validated before completion.
+
+Physical caps limit requests and bytes issued through this job; they are **not a guaranteed AWS bill limit**. Temporary-copy storage, early deletion, external activity, service-side charges, and requests whose outcome was interrupted can cost money. Restored copies expire. Review current regional prices, IAM, bucket lifecycle rules, and available destination/scratch capacity before enabling execution. Live AWS recovery and real charges remain untested in this development environment.
+
+The legacy `restore-plan`, `restore`, and `prefetch` commands are restricted to the explicitly test-only local backend because they lack durable approval and hard request budgets. Local prefetch defaults to dry-run and requires `--execute`; it submits without inline waiting and reports requested, pending, available, and failed counts separately.
+
+Remote repair and compaction never submit new cold restores. If a required pack or replica is still cold, they fail with `restore-pending`; after a separately reviewed restore has made that copy available, rerun the maintenance command. Local test fixtures retain blocking restore-and-wait behavior so their recovery paths can be exercised without AWS.
+
+Supported tiers are Flexible Retrieval Bulk/Standard/Expedited and Deep Archive Bulk/Standard. Instant Retrieval bypasses cold restore requests but still consumes download/request allowances.
 
 ## Catalog recovery
 

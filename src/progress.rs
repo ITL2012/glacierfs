@@ -196,6 +196,34 @@ impl ProgressReporter {
         self.write()
     }
 
+    pub fn set_stage(&self, stage: &str) -> Result<()> {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| Error::Storage("progress lock poisoned".into()))?;
+            inner.snapshot.stage = stage.into();
+            inner.snapshot.state = ProgressState::Running;
+            inner.snapshot.error_code = None;
+            inner.snapshot.updated_unix = now_unix();
+        }
+        self.write()
+    }
+
+    pub fn set_processed(&self, items: u64, bytes: u64) -> Result<()> {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| Error::Storage("progress lock poisoned".into()))?;
+            inner.snapshot.processed_items = items;
+            inner.snapshot.processed_bytes = bytes;
+            inner.snapshot.updated_unix = now_unix();
+            inner.snapshot.percent = percent(&inner.snapshot);
+        }
+        self.write()
+    }
+
     pub fn advance(&self, items: u64, bytes: u64) -> Result<()> {
         let should_write = {
             let mut inner = self

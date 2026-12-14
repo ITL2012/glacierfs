@@ -57,14 +57,16 @@ glacierfs profile /path/to/data --output /path/to/profile.json
 glacierfs backup /path/to/data --dataset documents
 glacierfs snapshots --dataset documents
 glacierfs find report --dataset documents
-glacierfs restore-plan SNAPSHOT_UUID --path documents/report.pdf
-glacierfs restore SNAPSHOT_UUID \
+glacierfs bulk-restore-plan SNAPSHOT_UUID \
   --path documents/report.pdf \
-  --destination /path/to/new-restore-directory \
-  --execute
+  --destination /path/to/new-restore-directory
 ```
 
-Restore refuses to overwrite existing paths. Glacier Flexible Retrieval and Deep Archive require whole-pack restoration before complete-record range downloads. Instant Retrieval does not require a restore request.
+The plan is local-only: it submits no restores and downloads no file data. Review its job ID, fingerprint, physical usage requirements, and explicit `UNKNOWN` cost. Real-backend execution additionally requires `restore.allow_recovery_execute = true`, `--execute`, `--approve-plan FINGERPRINT`, `--allow-unknown-costs`, and finite caps for cold restores, full-pack restore bytes, download bytes, range requests, and metadata/status requests. See [the guarded recovery workflow](docs/OPERATIONS.md#guarded-bulk-recovery) before enabling it.
+
+Execution is nonblocking and resumable; a `waiting` result means Glacier restoration is still pending. Rerun the same approved command later. `bulk-restore-status JOB_ID` reads only local state. Duplicate files and XL parts share physical downloads, while every logical output is independently verified and committed. Existing mismatched paths are never overwritten.
+
+Glacier Flexible Retrieval and Deep Archive require whole-pack restoration before complete-record range downloads. Instant Retrieval does not require a restore request. Physical usage caps are not a guaranteed AWS bill limit: temporary-copy storage, uncertain interrupted requests, external activity, and unpriced charges still require operator review.
 
 Every command supports `--json`. See [operations](docs/OPERATIONS.md) for all commands, and [AWS setup](docs/AWS_SETUP.md) for IAM and bucket guidance.
 

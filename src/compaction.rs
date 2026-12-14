@@ -713,11 +713,8 @@ async fn restore_old_pack(
         packs: vec![pack_plan],
         expected_time_seconds: None,
     };
-    let options = crate::restore::RestoreOptions::from_config(
-        &config.restore,
-        config.encryption.scratch_directory.clone(),
-    )?;
-    crate::restore::prefetch_restores(catalog, storage, &plan, &options).await?;
+    let options = crate::restore::maintenance_restore_options(storage.kind(), config)?;
+    crate::restore::ensure_pack_available(catalog, storage, &plan.packs[0], &options).await?;
     Ok(())
 }
 

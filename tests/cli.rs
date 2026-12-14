@@ -161,6 +161,103 @@ fn binary_backup_restore_and_clean_catalog_rebuild() {
 }
 
 #[test]
+fn binary_bulk_recovery_requires_approval_and_budgets_then_resumes() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("vault");
+    let store = root.path().join("objects");
+    let source = root.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    let contents = b"guarded bulk recovery".repeat(1000);
+    fs::write(source.join("first.txt"), &contents).unwrap();
+    fs::write(source.join("alias.txt"), &contents).unwrap();
+    run(
+        &home,
+        &store,
+        &[
+            "init",
+            "--home",
+            path_text(&home),
+            "--archive-bucket",
+            "archive",
+            "--cache-bucket",
+            "cache",
+            "--catalog-bucket",
+            "catalog",
+        ],
+    );
+    let backup = json(run(
+        &home,
+        &store,
+        &["backup", path_text(&source), "--dataset", "docs"],
+    ));
+    let snapshot_id = backup["snapshot_id"].as_str().unwrap();
+    let destination = root.path().join("bulk-restored");
+    let plan = json(run(
+        &home,
+        &store,
+        &[
+            "bulk-restore-plan",
+            snapshot_id,
+            "--destination",
+            path_text(&destination),
+        ],
+    ));
+    assert_eq!(plan["logical_files"], 2);
+    assert_eq!(plan["unique_contents"], 1);
+    assert_eq!(plan["cost_estimate"], "UNKNOWN");
+    let job_id = plan["job_id"].as_str().unwrap();
+    let approval = plan["plan_fingerprint"].as_str().unwrap();
+    let status = json(run(&home, &store, &["bulk-restore-status", job_id]));
+    assert_eq!(status["files_committed"], 0);
+    assert_eq!(status["budget"], Value::Null);
+
+    let refused = schema_output(&home, &store, &["bulk-restore", job_id]);
+    assert!(!refused.status.success());
+
+    let cold = plan["cold_restore_requests_worst_case"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let full = plan["full_pack_restore_bytes_worst_case"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let download = plan["download_bytes"].as_u64().unwrap().to_string();
+    let ranges = plan["range_requests"].as_u64().unwrap().to_string();
+    let metadata = plan["metadata_request_limit"].as_u64().unwrap().to_string();
+    let execute = [
+        "bulk-restore",
+        job_id,
+        "--execute",
+        "--approve-plan",
+        approval,
+        "--allow-unknown-costs",
+        "--max-cold-restores",
+        &cold,
+        "--max-full-pack-restore-bytes",
+        &full,
+        "--max-download-bytes",
+        &download,
+        "--max-range-requests",
+        &ranges,
+        "--max-metadata-requests",
+        &metadata,
+    ];
+    let first = json(run(&home, &store, &execute));
+    assert_eq!(first["state"], "waiting");
+    assert_eq!(first["packs_submitted"], 1);
+    assert!(!destination.join("first.txt").exists());
+    let second = json(run(&home, &store, &execute));
+    assert_eq!(second["state"], "completed");
+    assert_eq!(second["files_committed"], 2);
+    assert_eq!(fs::read(destination.join("first.txt")).unwrap(), contents);
+    assert_eq!(fs::read(destination.join("alias.txt")).unwrap(), contents);
+    let repeated = json(run(&home, &store, &execute));
+    assert_eq!(repeated["state"], "completed");
+    assert_eq!(repeated["usage"], second["usage"]);
+}
+
+#[test]
 fn binary_recovery_drill_is_explicitly_local_only() {
     let root = TempDir::new().unwrap();
     let home = root.path().join("vault");

@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use crate::{backup, cache, catalog, config, cost, keys, recovery, restore, storage};
+use crate::{backup, bulk_restore, cache, catalog, config, cost, keys, recovery, restore, storage};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -143,6 +143,43 @@ pub enum Command {
         #[arg(long)]
         path: Option<String>,
     },
+    BulkRestorePlan {
+        snapshot_id: Uuid,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long)]
+        destination: PathBuf,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        concurrency: Option<usize>,
+        #[arg(long)]
+        scratch_directory: Option<PathBuf>,
+    },
+    BulkRestore {
+        job_id: Uuid,
+        #[arg(long)]
+        execute: bool,
+        #[arg(long)]
+        approve_plan: Option<String>,
+        #[arg(long)]
+        allow_unknown_costs: bool,
+        #[arg(long)]
+        retry_failed_requests: bool,
+        #[arg(long)]
+        max_cold_restores: Option<u64>,
+        #[arg(long)]
+        max_full_pack_restore_bytes: Option<u64>,
+        #[arg(long)]
+        max_download_bytes: Option<u64>,
+        #[arg(long)]
+        max_range_requests: Option<u64>,
+        #[arg(long)]
+        max_metadata_requests: Option<u64>,
+    },
+    BulkRestoreStatus {
+        job_id: Uuid,
+    },
     Restore {
         snapshot_id: Uuid,
         #[arg(long, conflicts_with = "all")]
@@ -260,6 +297,8 @@ pub enum Command {
         path: Option<String>,
         #[arg(long)]
         tier: Option<String>,
+        #[arg(long)]
+        execute: bool,
     },
 }
 
@@ -736,6 +775,7 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
             )?;
         }
         Command::RestorePlan { snapshot_id, path } => {
+            reject_legacy_remote_recovery(context.backend, "restore-plan")?;
             let plan = restore::plan_restore(
                 &context.catalog,
                 context.storage.as_ref(),
@@ -745,6 +785,107 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
             .await?;
             emit(cli.json, &plan)?;
         }
+        Command::BulkRestorePlan {
+            snapshot_id,
+            path,
+            destination,
+            tier,
+            concurrency,
+            scratch_directory,
+        } => {
+            let snapshot = context.catalog.get_snapshot(*snapshot_id)?;
+            let dataset_config = context
+                .config
+                .for_dataset(&context.catalog, snapshot.dataset_id)?;
+            let policy = bulk_restore::BulkRecoveryPolicy {
+                tier: tier.clone().unwrap_or(dataset_config.restore.tier),
+                restored_copy_days: dataset_config.restore.restored_copy_days,
+                poll_seconds: dataset_config.restore.poll_seconds,
+                maximum_wait_seconds: dataset_config.restore.maximum_wait_seconds,
+                coalesce_gap_bytes: dataset_config.restore.coalesce_gap_bytes,
+                coalesce_max_bytes: dataset_config.restore.coalesce_max_bytes,
+                concurrency: concurrency
+                    .unwrap_or(dataset_config.restore.bulk_recovery_concurrency),
+                scratch_directory: scratch_directory
+                    .clone()
+                    .unwrap_or(dataset_config.encryption.scratch_directory),
+            };
+            let plan = bulk_restore::plan_bulk_recovery(
+                &context.catalog,
+                *snapshot_id,
+                path.as_deref(),
+                destination,
+                &policy,
+            )?;
+            emit(cli.json, &plan)?;
+        }
+        Command::BulkRestoreStatus { job_id } => {
+            let status = bulk_restore::bulk_recovery_status(&context.catalog, *job_id)?;
+            emit(cli.json, &status)?;
+        }
+        Command::BulkRestore {
+            job_id,
+            execute,
+            approve_plan,
+            allow_unknown_costs,
+            retry_failed_requests,
+            max_cold_restores,
+            max_full_pack_restore_bytes,
+            max_download_bytes,
+            max_range_requests,
+            max_metadata_requests,
+        } => {
+            if !execute {
+                return Err(Error::UnsafeOperation(
+                    "bulk-restore requires --execute and an exact plan approval; use bulk-restore-status for a local-only status check"
+                        .into(),
+                ));
+            }
+            if context.backend != storage::BackendKind::Local
+                && !context.config.restore.allow_recovery_execute
+            {
+                return Err(Error::UnsafeOperation(
+                    "bulk recovery execution is disabled; set restore.allow_recovery_execute = true only after reviewing the plan"
+                        .into(),
+                ));
+            }
+            let approval = approve_plan.as_deref().ok_or_else(|| {
+                Error::UnsafeOperation("bulk-restore --execute requires --approve-plan".into())
+            })?;
+            let budget = bulk_restore::RecoveryBudget {
+                cold_restore_requests: required_budget(*max_cold_restores, "--max-cold-restores")?,
+                full_pack_restore_bytes: required_budget(
+                    *max_full_pack_restore_bytes,
+                    "--max-full-pack-restore-bytes",
+                )?,
+                download_bytes: required_budget(*max_download_bytes, "--max-download-bytes")?,
+                range_requests: required_budget(*max_range_requests, "--max-range-requests")?,
+                metadata_requests: required_budget(
+                    *max_metadata_requests,
+                    "--max-metadata-requests",
+                )?,
+            };
+            let progress = cli
+                .progress_file
+                .as_ref()
+                .map(|path| {
+                    crate::progress::ProgressReporter::open(path, &format!("bulk-restore-{job_id}"))
+                })
+                .transpose()?;
+            let report = bulk_restore::execute_bulk_recovery(
+                &context.catalog,
+                context.storage.as_ref(),
+                &context.keys,
+                *job_id,
+                approval,
+                budget,
+                *allow_unknown_costs,
+                *retry_failed_requests,
+                progress.as_ref(),
+            )
+            .await?;
+            emit(cli.json, &report)?;
+        }
         Command::Restore {
             snapshot_id,
             path,
@@ -753,6 +894,7 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
             execute,
             tier,
         } => {
+            reject_legacy_remote_recovery(context.backend, "restore")?;
             if !execute {
                 return Err(Error::UnsafeOperation(
                     "restore requires --execute; use restore-plan for a dry run".into(),
@@ -1072,7 +1214,9 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
             snapshot_id,
             path,
             tier,
+            execute,
         } => {
+            reject_legacy_remote_recovery(context.backend, "prefetch")?;
             let plan = restore::plan_restore(
                 &context.catalog,
                 context.storage.as_ref(),
@@ -1093,17 +1237,30 @@ async fn dispatch(cli: &Cli, context: Context) -> Result<()> {
                 dataset_config.encryption.scratch_directory.clone(),
             )?;
             options.cold_read_policy = dataset_config.cache.cold_read_policy;
-            let count = restore::prefetch_restores(
-                &context.catalog,
-                context.storage.as_ref(),
-                &plan,
-                &options,
-            )
-            .await?;
-            emit(
-                cli.json,
-                &serde_json::json!({"packs_requested_or_available": count}),
-            )?;
+            if !execute {
+                emit(
+                    cli.json,
+                    &serde_json::json!({
+                        "dry_run": true,
+                        "restore_requests_submitted": false,
+                        "unique_packs": plan.unique_packs,
+                        "already_available_packs": plan.already_available_packs,
+                        "new_restore_requests": plan.new_restore_requests,
+                        "total_full_pack_bytes": plan.total_full_pack_bytes,
+                        "cost_estimate": "UNKNOWN",
+                        "note": "legacy prefetch is local-test-only; use the guarded bulk recovery commands for remote execution"
+                    }),
+                )?;
+            } else {
+                let report = restore::prefetch_restores(
+                    &context.catalog,
+                    context.storage.as_ref(),
+                    &plan,
+                    &options,
+                )
+                .await?;
+                emit(cli.json, &report)?;
+            }
         }
         Command::Mount {
             dataset,
@@ -1617,6 +1774,23 @@ fn select_snapshot(
     catalog
         .latest_complete_snapshot(datasets[0].dataset_id)?
         .ok_or_else(|| Error::NotArchived("dataset has no completed snapshot".into()))
+}
+
+fn required_budget(value: Option<u64>, name: &str) -> Result<u64> {
+    value.ok_or_else(|| {
+        Error::UnsafeOperation(format!(
+            "bulk-restore --execute requires an explicit finite {name}; zero means no spending"
+        ))
+    })
+}
+
+fn reject_legacy_remote_recovery(backend: storage::BackendKind, command: &str) -> Result<()> {
+    if backend != storage::BackendKind::Local {
+        return Err(Error::UnsafeOperation(format!(
+            "legacy {command} is disabled on remote backends because it has no durable plan approval or hard request budgets; use bulk-restore-plan, bulk-restore, and bulk-restore-status"
+        )));
+    }
+    Ok(())
 }
 
 fn restore_selection(all: bool, path: Option<&str>) -> Result<Option<&str>> {

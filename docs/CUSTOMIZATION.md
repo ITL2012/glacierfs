@@ -93,6 +93,22 @@ provisional_target = false
 
 The default target is 20 GiB. Files larger than the configured target become XL part series with complete sibling manifests and whole-file verification on restore; ordinary files are never split. Use `packet-plan --exact` to measure actual output before changing production settings.
 
+## Recovery execution controls
+
+Remote bulk recovery is default-deny. Review a local `bulk-restore-plan` before changing the existing `[restore]` section:
+
+```toml
+[restore]
+allow_recovery_execute = false
+bulk_recovery_concurrency = 2
+# Existing tier, polling, restored-copy, and range-coalescing settings also
+# become part of each recovery plan fingerprint.
+```
+
+`allow_recovery_execute` defaults to `false` and must be explicitly enabled for a non-local backend. It does not execute anything by itself: every run still requires `--execute`, the exact `--approve-plan` fingerprint, `--allow-unknown-costs` while pricing is unsupplied, and all five finite physical budgets. Budgets and policy are bound to the job and cannot be silently changed on resume. Remote repair and compaction are separately fail-closed: they use an already-available restored copy but never submit a new cold restore.
+
+`bulk_recovery_concurrency` defaults to `2` and is limited to 1–64 concurrent status, submission, or range operations. `coalesce_gap_bytes` and `coalesce_max_bytes` change both planned and executed ranges, so changing them requires a new plan. `poll_seconds` and `maximum_wait_seconds` size the metadata/status allowance; execution itself remains nonblocking and returns `waiting` for later resume. Use `--scratch-directory` at planning time to place durable recovery scratch on suitable storage. See [OPERATIONS.md](OPERATIONS.md#guarded-bulk-recovery).
+
 ## Worker limits
 
 ```toml

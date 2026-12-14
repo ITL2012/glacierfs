@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod benchmark;
+pub mod bulk_restore;
 pub mod cache;
 pub mod capsule;
 pub mod catalog;

@@ -37,6 +37,10 @@ The local COW namespace still contains logical paths, but recovery no longer nee
 
 An ordinary logical file belongs to exactly one pack, so an individual restore usually requires one archive object. Directory restores consolidate by pack and download complete record ranges only after whole-object Glacier restoration. Nearby ranges are coalesced under `restore.coalesce_gap_bytes` and `restore.coalesce_max_bytes`; each record is still decrypted and verified independently. Reports separate actual downloaded bytes, record bytes, gap bytes, and ranged requests. Dictionary-compressed files additionally fetch their same-pack base record when needed.
 
+Bulk recovery persists namespace entries, physical records, cold state, usage, XL parts, and per-path commits in SQLCipher. Namespace planning is paged, object operations have bounded concurrency, and verified record/XL checkpoints avoid restarting the entire dataset after interruption. Duplicate aliases share physical downloads but are published and validated separately. The active-pack queue and one pack's record list are still materialized in memory, so million-pack jobs require a representative benchmark rather than an unbounded-scale claim.
+
+More recovery concurrency can overlap status, submission, and range I/O, but it also increases request rate, scratch usage, destination I/O, and failure blast radius. Start with `restore.bulk_recovery_concurrency = 2`. Larger coalesced ranges reduce GET count but increase downloaded gap bytes and the conservative cost of a failed range; the planner uses the same dependency/coalescing logic as execution so these tradeoffs are visible before approval.
+
 A larger pack can reduce object/request overhead but increases full-pack restore bytes, temporary-copy storage, failure blast radius, and latency. A smaller pack improves selective restore granularity but increases object count and per-object metadata. Use measured Pareto comparisons rather than a universal “optimal” size.
 
 ## Reliability constraints
@@ -63,4 +67,5 @@ Before a large production rollout, measure:
 - Hot-upload request rate and throttling behavior.
 - Catalog generation size and clean-machine recovery time.
 - Full-pack versus record-range restore traffic.
+- Bulk-recovery active-pack memory, scratch capacity, range failure/retry usage, and resume throughput.
 - Early-deletion exposure and compaction savings after minimum durations.

@@ -2705,6 +2705,245 @@ impl Catalog {
         Ok(out)
     }
 
+    /// List a bounded page in the same deterministic order as [`Self::list_namespace`].
+    ///
+    /// `after` is the last logical path returned by the preceding page. A selection
+    /// restricts the walk to one file, or to a directory and its descendants. Cursors
+    /// are selection-specific and must name an entry within that selection.
+    pub fn list_namespace_page(
+        &self,
+        root: DirectoryId,
+        after: Option<&str>,
+        selection: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NamespaceEntry>> {
+        if limit == 0 {
+            return Err(Error::Configuration(
+                "namespace page limit must be nonzero".into(),
+            ));
+        }
+        if let Some(path) = selection {
+            validate_logical_path(path)?;
+        }
+        if let Some(path) = after {
+            validate_logical_path(path)?;
+        }
+
+        let indexed: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT entry_count FROM search_index_roots WHERE root_directory_id = ?1",
+                params![root.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let use_index = match indexed {
+            None => false,
+            Some(entry_count) if entry_count > 0 => self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM search_index WHERE root_directory_id = ?1)",
+                params![root.as_slice()],
+                |row| row.get(0),
+            )?,
+            Some(_) => true,
+        };
+        if use_index {
+            self.list_indexed_namespace_page(root, after, selection, limit)
+        } else {
+            self.list_walked_namespace_page(root, after, selection, limit)
+        }
+    }
+
+    fn list_indexed_namespace_page(
+        &self,
+        root: DirectoryId,
+        after: Option<&str>,
+        selection: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NamespaceEntry>> {
+        let selection_kind = selection
+            .map(|path| {
+                let kind: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT kind FROM search_index WHERE root_directory_id = ?1 AND path = ?2",
+                        params![root.as_slice(), path],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                kind.map(|kind| EntryKind::from_name(&kind))
+                    .transpose()?
+                    .ok_or_else(|| Error::InvalidPath(PathBuf::from(path)))
+            })
+            .transpose()?;
+        let after_order = after
+            .map(|path| {
+                self.conn
+                    .query_row(
+                        "SELECT traversal_order FROM search_index \
+                         WHERE root_directory_id = ?1 AND path = ?2",
+                        params![root.as_slice(), path],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| Error::InvalidPath(PathBuf::from(path)))
+            })
+            .transpose()?;
+        validate_page_cursor_selection(after, selection, selection_kind)?;
+
+        // A directory selection includes its own row and all rows below it. Prefix
+        // matching uses substr rather than LIKE so logical '%' and '_' stay literal.
+        let mut statement = self.conn.prepare(
+            "SELECT path, kind, directory_id, file_id, content_id, plaintext_sha256, original_size, metadata_json \
+             FROM search_index \
+             WHERE root_directory_id = ?1 \
+               AND (?2 IS NULL OR traversal_order > ?2) \
+               AND (?3 IS NULL \
+                    OR (?4 = 0 AND path = ?3) \
+                    OR (?4 = 1 AND (path = ?3 OR substr(path, 1, length(?3) + 1) = ?3 || '/'))) \
+             ORDER BY traversal_order LIMIT ?5",
+        )?;
+        let directory_selection = i64::from(selection_kind == Some(EntryKind::Directory));
+        let capacity = limit.min(4096);
+        let limit = i64::try_from(limit)
+            .map_err(|_| Error::Configuration("namespace page limit is too large".into()))?;
+        let rows = statement.query_map(
+            params![
+                root.as_slice(),
+                after_order,
+                selection,
+                directory_selection,
+                limit
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            },
+        )?;
+        let mut entries = Vec::with_capacity(capacity);
+        for row in rows {
+            let (path, kind, directory_id, file_id, content_id, digest, size, metadata) = row?;
+            entries.push(NamespaceEntry {
+                path,
+                kind: EntryKind::from_name(&kind)?,
+                directory_id: opt_digest(directory_id)?,
+                file_id: opt_digest(file_id)?,
+                content_id: opt_uuid(content_id)?,
+                plaintext_sha256: opt_digest(digest)?,
+                original_size: size.map(i64_to_u64).transpose()?,
+                metadata: serde_json::from_str(&metadata)?,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn list_walked_namespace_page(
+        &self,
+        root: DirectoryId,
+        after: Option<&str>,
+        selection: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<NamespaceEntry>> {
+        let selected = selection
+            .map(|path| {
+                self.lookup_path(root, path)?
+                    .ok_or_else(|| Error::InvalidPath(PathBuf::from(path)))
+            })
+            .transpose()?;
+        if let Some(path) = after
+            && self.lookup_path(root, path)?.is_none()
+        {
+            return Err(Error::InvalidPath(PathBuf::from(path)));
+        }
+        let selection_kind = selected.as_ref().map(|entry| entry.kind);
+        validate_page_cursor_selection(after, selection, selection_kind)?;
+
+        if let Some(selected) = selected.as_ref()
+            && selected.kind != EntryKind::Directory
+        {
+            return Ok(if after.is_some() {
+                Vec::new()
+            } else {
+                vec![selected.clone()]
+            });
+        }
+
+        let mut out = Vec::with_capacity(limit.min(4096));
+        let mut stack: Vec<(DirectoryId, String, usize)> = Vec::new();
+        let mut skipping_to = after;
+        if let Some(selected) = selected {
+            let directory_id = selected.directory_id.ok_or_else(|| {
+                Error::Integrity("selected directory has no directory reference".into())
+            })?;
+            let depth = selected.path.split('/').count();
+            if after == Some(selected.path.as_str()) {
+                skipping_to = None;
+            } else if after.is_none() {
+                out.push(selected.clone());
+                if out.len() == limit {
+                    return Ok(out);
+                }
+            }
+            stack.push((directory_id, selected.path, depth));
+        } else {
+            stack.push((root, String::new(), 0));
+        }
+
+        while out.len() < limit {
+            let Some((directory_id, prefix, depth)) = stack.pop() else {
+                break;
+            };
+            if depth > MAX_PATH_DEPTH {
+                continue;
+            }
+            let entries = self.directory_entries(directory_id)?;
+            let mut children = Vec::new();
+            for entry in entries {
+                let path = if prefix.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{prefix}/{}", entry.name)
+                };
+                if let Some(child) = entry.child_directory_id {
+                    children.push((child, path.clone(), depth + 1));
+                }
+                if let Some(cursor) = skipping_to {
+                    if path == cursor {
+                        skipping_to = None;
+                    }
+                    continue;
+                }
+                out.push(NamespaceEntry {
+                    path,
+                    kind: entry.kind,
+                    directory_id: entry.child_directory_id,
+                    file_id: entry.file_id,
+                    content_id: entry.content_id,
+                    plaintext_sha256: entry.plaintext_sha256,
+                    original_size: entry.original_size,
+                    metadata: entry.metadata,
+                });
+                if out.len() == limit {
+                    return Ok(out);
+                }
+            }
+            for (child, path, depth) in children.into_iter().rev() {
+                stack.push((child, path, depth));
+            }
+        }
+        if let Some(path) = skipping_to {
+            return Err(Error::InvalidPath(PathBuf::from(path)));
+        }
+        Ok(out)
+    }
+
     /// Resolve a path relative to `root`.
     pub fn lookup_path(&self, root: DirectoryId, path: &str) -> Result<Option<NamespaceEntry>> {
         if path.is_empty() {
@@ -3901,6 +4140,24 @@ impl Catalog {
         )
         .transpose()
     }
+}
+
+fn validate_page_cursor_selection(
+    after: Option<&str>,
+    selection: Option<&str>,
+    selection_kind: Option<EntryKind>,
+) -> Result<()> {
+    let (Some(after), Some(selection), Some(kind)) = (after, selection, selection_kind) else {
+        return Ok(());
+    };
+    let within_directory = kind == EntryKind::Directory
+        && after
+            .strip_prefix(selection)
+            .is_some_and(|suffix| suffix.starts_with('/'));
+    if after != selection && !within_directory {
+        return Err(Error::InvalidPath(PathBuf::from(after)));
+    }
+    Ok(())
 }
 
 struct EntryRow {

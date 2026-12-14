@@ -105,6 +105,10 @@ pub struct RestoreConfig {
     pub coalesce_gap_bytes: u64,
     #[serde(default = "default_coalesce_max_bytes")]
     pub coalesce_max_bytes: u64,
+    #[serde(default = "default_bulk_recovery_concurrency")]
+    pub bulk_recovery_concurrency: usize,
+    #[serde(default)]
+    pub allow_recovery_execute: bool,
     #[serde(default)]
     pub cold_read_policy: Option<ColdReadPolicy>,
 }
@@ -254,6 +258,10 @@ fn default_coalesce_gap_bytes() -> u64 {
 
 fn default_coalesce_max_bytes() -> u64 {
     16 * 1024 * 1024
+}
+
+fn default_bulk_recovery_concurrency() -> usize {
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -420,6 +428,8 @@ impl Config {
                 restored_copy_days: 7,
                 coalesce_gap_bytes: 64 * 1024,
                 coalesce_max_bytes: 16 * 1024 * 1024,
+                bulk_recovery_concurrency: 2,
+                allow_recovery_execute: false,
                 cold_read_policy: None,
             },
             retention: RetentionConfig {

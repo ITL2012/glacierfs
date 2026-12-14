@@ -1,11 +1,11 @@
 //! Pack-consolidated restore planning and verified complete-file recovery.
 
 use crate::catalog::{Catalog, EntryKind, NamespaceEntry};
-use crate::config::{ColdReadPolicy, RestoreConfig};
+use crate::config::{ColdReadPolicy, Config, RestoreConfig};
 use crate::keys::Keyring;
 use crate::model::{CompressionAlgorithm, EncryptionAlgorithm, RecordLocation, StorageClass};
 use crate::pack::{PackRecord, extract_record_range};
-use crate::storage::{ObjectRef, ObjectStorage, RestoreStatus, RestoreTier, now_unix};
+use crate::storage::{BackendKind, ObjectRef, ObjectStorage, RestoreStatus, RestoreTier, now_unix};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,12 +110,31 @@ impl RestoreOptions {
     }
 }
 
+pub(crate) fn maintenance_restore_options(
+    backend: BackendKind,
+    config: &Config,
+) -> Result<RestoreOptions> {
+    let mut options =
+        RestoreOptions::from_config(&config.restore, config.encryption.scratch_directory.clone())?;
+    if backend != BackendKind::Local {
+        options.cold_read_policy = ColdReadPolicy::FailFast;
+    }
+    Ok(options)
+}
+
 pub fn dictionary_dependencies(records: &[PackRecord]) -> Vec<PackRecord> {
-    let ids: BTreeSet<Uuid> = records
+    dictionary_dependencies_from(records, records)
+}
+
+fn dictionary_dependencies_from(
+    selected_records: &[PackRecord],
+    pack_records: &[PackRecord],
+) -> Vec<PackRecord> {
+    let ids: BTreeSet<Uuid> = selected_records
         .iter()
         .filter_map(|record| record.dictionary_record_id)
         .collect();
-    records
+    pack_records
         .iter()
         .filter(|record| ids.contains(&record.record_id))
         .cloned()
@@ -359,15 +378,16 @@ pub async fn plan_restore(
             bytes_requiring_restoration =
                 bytes_requiring_restoration.saturating_add(pack.pack_file_size.unwrap_or(0));
         }
+        let selected_records = records.values().cloned().collect::<Vec<_>>();
+        let dictionary_records =
+            dictionary_dependencies_from(&selected_records, &catalog.list_pack_records(pack_id)?);
         packs.push(RestorePackPlan {
             pack_id,
             object,
             storage_class: pack.storage_class,
             full_pack_size: pack.pack_file_size.unwrap_or(0),
-            dictionary_records: dictionary_dependencies(
-                &records.values().cloned().collect::<Vec<_>>(),
-            ),
-            records: records.into_values().collect(),
+            dictionary_records,
+            records: selected_records,
             selected_replica_id,
             restore_status: status.as_str().into(),
             new_restore_request: new_request,
@@ -675,18 +695,73 @@ async fn execute_restore_impl(
     Ok(report)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PrefetchReport {
+    pub requested: u64,
+    pub pending: u64,
+    pub available: u64,
+    pub failed: u64,
+    pub errors: Vec<String>,
+}
+
 pub async fn prefetch_restores(
     catalog: &Catalog,
     storage: &dyn ObjectStorage,
     plan: &RestorePlan,
     options: &RestoreOptions,
-) -> Result<u64> {
-    let mut count = 0_u64;
+) -> Result<PrefetchReport> {
+    let mut report = PrefetchReport {
+        requested: 0,
+        pending: 0,
+        available: 0,
+        failed: 0,
+        errors: Vec::new(),
+    };
     for pack in &plan.packs {
-        ensure_pack_available(catalog, storage, pack, options).await?;
-        count += 1;
+        if pack.storage_class == StorageClass::GlacierInstantRetrieval {
+            report.available += 1;
+            continue;
+        }
+        validate_retrieval_tier(pack.storage_class, options.tier)?;
+        match storage.restore_status(&pack.object).await {
+            Ok(RestoreStatus::Available | RestoreStatus::NotRequired) => report.available += 1,
+            Ok(RestoreStatus::Pending) => report.pending += 1,
+            Ok(RestoreStatus::NotRequested) => {
+                if options.cold_read_policy == ColdReadPolicy::FailFast {
+                    report.failed += 1;
+                    report.errors.push("restore-pending".into());
+                    continue;
+                }
+                let job = catalog.create_restore_job(
+                    pack.pack_id,
+                    &pack.object.bucket,
+                    &pack.object.key,
+                    options.tier.s3_name(),
+                    options.restored_copy_days,
+                )?;
+                match storage
+                    .restore(&pack.object, options.tier, options.restored_copy_days)
+                    .await
+                {
+                    Ok(()) => {
+                        catalog.update_restore_job(job, "in-progress", None)?;
+                        report.requested += 1;
+                        report.pending += 1;
+                    }
+                    Err(error) => {
+                        catalog.update_restore_job(job, "failed", None)?;
+                        report.failed += 1;
+                        report.errors.push(error.code().into());
+                    }
+                }
+            }
+            Err(error) => {
+                report.failed += 1;
+                report.errors.push(error.code().into());
+            }
+        }
     }
-    Ok(count)
+    Ok(report)
 }
 
 pub(crate) async fn ensure_pack_available(
@@ -1013,26 +1088,32 @@ fn destination_path(root: &Path, logical: &str) -> Result<PathBuf> {
 }
 
 fn copy_verified(source: &Path, destination: &Path, record: &PackRecord) -> Result<()> {
+    let parent = destination.parent().ok_or_else(|| {
+        Error::UnsafeOperation("restore destination has no parent directory".into())
+    })?;
     let mut input = fs::File::open(source).map_err(|e| Error::io(source, e))?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .map_err(|e| Error::io(destination, e))?;
-    let copied = std::io::copy(&mut input, &mut output).map_err(|e| Error::io(destination, e))?;
-    output.sync_all().map_err(|e| Error::io(destination, e))?;
-    drop(output);
+    let mut output = tempfile::Builder::new()
+        .prefix(".glacierfs-restore-")
+        .tempfile_in(parent)
+        .map_err(|e| Error::io(parent, e))?;
+    let copied =
+        std::io::copy(&mut input, output.as_file_mut()).map_err(|e| Error::io(output.path(), e))?;
+    output
+        .as_file()
+        .sync_all()
+        .map_err(|e| Error::io(output.path(), e))?;
     if copied != record.original_size {
-        let _ = fs::remove_file(destination);
         return Err(Error::Integrity("restored file size mismatch".into()));
     }
-    let mut file = fs::File::open(destination).map_err(|e| Error::io(destination, e))?;
+    let mut file = output.reopen().map_err(|e| Error::io(output.path(), e))?;
     let (digest, size) =
-        crate::crypto::hash_reader(&mut file).map_err(|e| Error::io(destination, e))?;
+        crate::crypto::hash_reader(&mut file).map_err(|e| Error::io(output.path(), e))?;
     if size != record.original_size || digest != record.plaintext_sha256 {
-        let _ = fs::remove_file(destination);
         return Err(Error::Integrity("restored file hash mismatch".into()));
     }
+    output
+        .persist_noclobber(destination)
+        .map_err(|error| Error::io(destination, error.error))?;
     Ok(())
 }
 
@@ -1059,4 +1140,86 @@ fn apply_metadata(path: &Path, metadata: &crate::model::FileMetadata) -> Result<
         filetime::FileTime::from_unix_time(metadata.modified_unix, metadata.modified_nanos);
     filetime::set_file_mtime(path, modified).map_err(|e| Error::io(path, e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use tempfile::TempDir;
+
+    fn copy_record(plaintext: &[u8]) -> PackRecord {
+        PackRecord {
+            record_id: Uuid::new_v4(),
+            content_id: Uuid::new_v4(),
+            plaintext_sha256: Sha256::digest(plaintext).into(),
+            original_size: plaintext.len() as u64,
+            compressed_size: plaintext.len() as u64,
+            record_offset: 0,
+            record_length: plaintext.len() as u64,
+            compression_algorithm: CompressionAlgorithm::None,
+            encryption_algorithm: EncryptionAlgorithm::XChaCha20Poly1305,
+            key_reference: String::new(),
+            dictionary_record_id: None,
+        }
+    }
+
+    #[test]
+    fn copy_verified_publishes_verified_contents_without_temp_files() {
+        let root = TempDir::new().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        let plaintext = b"verified restore contents";
+        fs::write(&source, plaintext).unwrap();
+
+        copy_verified(&source, &destination, &copy_record(plaintext)).unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), plaintext);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn copy_verified_verification_failures_leave_no_final_or_temp_file() {
+        for (actual, expected) in [
+            (&b"short"[..], &b"longer plaintext"[..]),
+            (&b"actual"[..], &b"expect"[..]),
+        ] {
+            let root = TempDir::new().unwrap();
+            let source = root.path().join("source");
+            let destination = root.path().join("destination");
+            fs::write(&source, actual).unwrap();
+
+            assert!(copy_verified(&source, &destination, &copy_record(expected)).is_err());
+
+            assert!(!destination.exists());
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn remote_maintenance_cold_reads_fail_fast() {
+        let root = TempDir::new().unwrap();
+        let config = Config::new(root.path(), Uuid::new_v4());
+        for backend in [BackendKind::S3, BackendKind::S3Compatible] {
+            let options = maintenance_restore_options(backend, &config).unwrap();
+            assert_eq!(options.cold_read_policy, ColdReadPolicy::FailFast);
+        }
+        let local = maintenance_restore_options(BackendKind::Local, &config).unwrap();
+        assert_eq!(local.cold_read_policy, ColdReadPolicy::Wait);
+    }
+
+    #[test]
+    fn copy_verified_never_replaces_an_existing_destination() {
+        let root = TempDir::new().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        let plaintext = b"new verified contents";
+        fs::write(&source, plaintext).unwrap();
+        fs::write(&destination, b"existing contents").unwrap();
+
+        assert!(copy_verified(&source, &destination, &copy_record(plaintext)).is_err());
+
+        assert_eq!(fs::read(&destination).unwrap(), b"existing contents");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
 }
